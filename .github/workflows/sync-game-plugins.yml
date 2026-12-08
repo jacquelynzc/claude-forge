@@ -3,6 +3,10 @@ name: Sync game-dev plugins
 # Weekly: pull upstream unity-agent-plugin and game-trend-skills into
 # unity-dev/ and game-trends/, re-apply the rename and local patches, and open
 # a PR. Nothing lands on main without review.
+#
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and
+# approve pull requests". Without it the push succeeds and PR creation fails;
+# this workflow now fails the run in that case instead of reporting success.
 on:
   schedule:
     - cron: "0 14 * * 1"
@@ -16,21 +20,35 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 26
+
       - name: Sync upstream
-        run: scripts/update-game-plugins.sh --apply | tee sync.log
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/update-game-plugins.sh --apply | tee sync.log
+
       - name: Open PR
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git diff --quiet && git diff --cached --quiet && { echo "no upstream changes"; exit 0; }
+          set -euo pipefail
+
+          # Only the paths this sync owns; sync.log is untracked scratch.
+          if [ -z "$(git status --porcelain -- unity-dev game-trends scripts/game-plugins.lock)" ]; then
+            echo "no upstream changes"
+            exit 0
+          fi
+
           branch="chore/sync-game-plugins-$(date +%Y%m%d)"
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
+
           # Bump the marketplace patch version so clients that key refreshes on
           # it (Cowork) pick up the new plugin contents.
           node -e '
@@ -41,10 +59,26 @@ jobs:
             fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
             console.log("marketplace version", j.version);
           '
+
           git add -A unity-dev game-trends scripts/game-plugins.lock .claude-plugin/marketplace.json
           git commit -m "chore(game-plugins): sync upstream"
           git push -f origin "$branch"
-          gh pr create --base main --head "$branch" \
-            --title "chore(game-plugins): sync upstream" \
-            --body "$(printf 'Automated upstream sync. Review the diff before merging, then update VENDOR.md.\n\n```\n%s\n```' "$(cat sync.log)")" \
-            || echo "PR already open for $branch"
+
+          {
+            echo "Automated upstream sync. Review the diff before merging, then update VENDOR.md."
+            echo
+            echo '```'
+            cat sync.log
+            echo '```'
+          } > pr-body.md
+
+          # Only skip when a PR for this branch is really open. Any other
+          # failure (permissions, API errors) fails the job.
+          open="$(gh pr list --head "$branch" --state open --json number --jq 'length')"
+          if [ "$open" -gt 0 ]; then
+            echo "PR already open for $branch"
+          else
+            gh pr create --base main --head "$branch" \
+              --title "chore(game-plugins): sync upstream" \
+              --body-file pr-body.md
+          fi
