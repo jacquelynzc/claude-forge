@@ -28,6 +28,8 @@ npm-debug.log*
 *.bak
 tmp/
 
+package-lock.json
+
 # NOTE: computer-commander/mcp-vendor/dist and node_modules are deliberately
 # vendored. computer-commander/mcp-vendor/.gitignore ignores them, so they are
 # added with `git add -f`. Do not add them here, and do not "clean up" tracked
