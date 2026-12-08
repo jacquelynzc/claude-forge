@@ -1,8 +1,7 @@
 {
   "name": "memory",
   "description": "Continuous memory for Claude Code. Extracts, summarizes, and compresses conversations into tiered daily logs. Claude remembers what you did yesterday.",
-  "version": "0.43.1",
-  "icon": "./.claude-plugin/icon.png",
+  "version": "0.47.0",
   "author": {
     "name": "Digital Process Tools"
   },

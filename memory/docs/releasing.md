@@ -124,6 +124,17 @@ would need `export-ignore`). Then:
   catches it loudly if it is too big. With an allow-list, a forgotten runtime file would vanish
   from every user's install with no error anywhere. A new dev-only top-level file or directory
   therefore needs adding here.
+- **It drops a hook that cannot run.** `hooks.d/after_save/60-git-reconcile.sh` is hard-disabled
+  pending [#969](https://github.com/Digital-Process-Tools/claude-remember/issues/969): it exits at
+  line 12, whatever `git_reconcile.enabled` says. Its ~430 unreachable lines still shipped from
+  v0.42.0 to v0.43.2, and the directory's scanner reads code that never runs. There, the
+  password-prompt variables (`GIT_ASKPASS`, `SSH_ASKPASS`, `core.askPass`) sit next to a fetch and
+  a push: the read-plus-send shape of "Uses a credential from the user's machine" (a reasoned
+  candidate, not yet observed to clear it). The entry is on the deny-list until #969 re-enables
+  the hook.
+  `tests/test_release_tree_no_dead_hook_body_1041.py` fails once the hook can run again, so the entry
+  cannot outlive the reason for it. The same test fails on any shipped `.sh` with code after an
+  unconditional top-level `exit`.
 - **It swaps `README.release.md` in for `README.md`** (`release_readme` in
   `.github/release-branch.json`, #898): a short release-only README with no `$VAR`/`${...}` and
   no network command names, written to keep #855's disclosure in substance (what runs, sends and
@@ -459,6 +470,28 @@ as a starting list for what README.md must disclose, not as a prediction of what
 flag: on `e6cf58f` the portal's credential warning named `README.md`,
 `scripts/session-start-hook.sh` and `.claude-plugin/plugin.json`, and none of those is a `REVIEW`
 line (the check skips `.md` files for this).
+
+**A credential named in a shipped shell script is a read on its own (v0.42.3).** The listed
+plugin's own version list shows v0.42.2 (`release` 55e1520) without the "Uses a credential from
+the user's machine" finding and v0.42.3 (`release` 8803994) with it, nothing else in the finding
+list changed (observed). That finding pairs a read with a send. v0.42.2 already shipped senders
+(the backup hook's push to its remote had been cited as the send side before), so the new
+version had to add a read, not only a send (reasoned). The only credential-shaped text the
+55e1520..8803994 release diff adds is the #974/#989 rotate advice in
+`hooks.d/after_save/50-git-backup.sh`: three log messages naming `haiku.oauth_token` and the
+command `claude setup-token`, in the same file as that push. `claude setup-token` in a
+user-facing string was cited verbatim as the read once before (#898, probe hE). The messages now
+give the same advice without either name ("the old haiku sign-in setting ... rotate it, make a
+new one the way the old one was made"), and
+`tests/test_release_tree_credential_text_in_shell.py` builds the release tree from `HEAD` and
+fails on any shipped `hooks/`, `hooks.d/` or `scripts/` `.sh` line matching the checker's
+`CREDENTIAL_USE` pattern or `setup-token`. `config.example.json` is left out on purpose: it named
+`oauth_token` on v0.42.2 too, which was clean. The new Windows hidden-window launcher
+(`scripts/windows-hidden-run.vbs`, #1002) arrived in the same version and is a send-shaped
+"run an assembled command line"; it is left as it is, because a send alone did not raise the
+finding on any earlier version. If the release-preview validation still shows the finding with
+this change, the launcher is the next suspect. The full-detail docs (`docs/git-backup-security.md`)
+are not shipped and still name the command.
 
 ## How the directory decides what to read
 
@@ -1004,10 +1037,22 @@ was "Validation ran out of time". That is the failure the `release` branch exist
   Anthropic reviewer" (Approved). Shipping one now would only clear the `ICON_MISSING` warning;
   it would not change the listing icon. **The lesson for a new plugin: ship the icon before the
   first portal submission** (see #865). For another repository: put the icon in the plugin
-  folder **before** the first save or submit. **Shipped, 2026-10-06 (#865):** remember now ships
-  `.claude-plugin/icon.png` (a square 512x512 PNG), referenced from `plugin.json`'s `icon` field,
-  purely to clear the `ICON_MISSING` warning -- per the "set only once" rule above this does not
-  change the live listing icon.
+  folder **before** the first save or submit. **Shipped, 2026-10-06 (#865, PR #922), then
+  removed:** v0.42.0 shipped `.claude-plugin/icon.png` (a square 512x512 PNG), referenced from
+  `plugin.json`'s `icon` field, purely to clear the `ICON_MISSING` warning. **Observed in the
+  portal's version list:** v0.41.0, with no icon, was not flagged; every version from v0.42.0 on
+  carries the policy finding "Image or font file that the plugin's code could run", cited on
+  `scripts/post-tool-hook.sh`, `scripts/session-start-hook.sh`, `scripts/user-prompt-hook.sh` and
+  `.claude-plugin/plugin.json`, and its text says the plugin "stays held for review". *Reasoned,
+  not confirmed by the portal:* the hooks' `dispatch()` loop runs executables out of a `hooks.d`
+  directory only known at runtime, so the scanner cannot rule out that the icon is one of them.
+  The icon was therefore removed again (#1041), and `tests/test_release_tree_ships_no_image.py`
+  now fails any built release tree that carries an image or font file, or a `plugin.json` with an
+  `icon` key. **The `ICON_MISSING` ("No icon") warning is expected from here on, and harmless:**
+  it is a warning, not a hold, and by the "set only once" rule above the file could never have
+  become remember's listing icon (first submitted on May 7, long before the icon existed; the
+  listing icon is the one an Anthropic reviewer set). Shipping it bought nothing but the cleared
+  warning, and cost a hold on every version. Do not add it back.
 - **`USES_HOOKS`** is information only and stays for any plugin that ships hooks.
 
 ### For another plugin repository, in addition to the reuse steps below
@@ -1026,6 +1071,9 @@ was "Validation ran out of time". That is the failure the `release` branch exist
    `_UNSCOPED_COMMANDS`.
 3. Make sure fake credentials live only in denied paths (`tests/`).
 4. Put the icon in the plugin folder before the first save or submission (see `ICON_MISSING`).
+   If your hooks run files the scanner cannot list ahead of time (a directory read at runtime,
+   as remember's `hooks.d` dispatch does), expect any shipped image to draw the "Image or font
+   file that the plugin's code could run" hold; remember dropped its icon for exactly that.
 5. Disclose in README.md everything the plugin runs, sends and stores; expect that disclosure to
    raise warnings, and leave it in.
 6. If the plugin itself was ever flagged, a clean, **Approved** version still needs the directory

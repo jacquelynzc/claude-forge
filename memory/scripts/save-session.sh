@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ============================================================================
 # save-session.sh — Extract and summarize a Claude Code session into daily memory
 # ============================================================================
@@ -70,15 +70,91 @@
 
 set -e
 
-trap 'log "error" "FAILED at line $LINENO (exit $?)"' ERR
+# Exit code reserved for an UNEXPECTED failure (one the ERR trap below
+# catches, not one of this script's own explicit `exit` lines) that struck
+# before now.md was touched -- the one class of failure session-end-hook.sh's
+# bounded retry is safe to repeat (#1056). Every deliberate exit in this file
+# (a lock timeout, an invalid session id, a summarizer failure, a write
+# error, a cooldown skip, nothing to save) keeps its ordinary 0/1 and is
+# therefore excluded from that retry BY CONSTRUCTION, not by this value
+# inspecting what failed -- the old "retry any nonzero exit" reasoning
+# conflated "safe to repeat" with "failed", which is what let a summarizer
+# failure get retried into a second count against thresholds.max_summary_failures,
+# and let a position-write failure AFTER a successful append get retried into
+# a duplicate entry (session-end-hook.sh's own self-review findings on
+# #1056). 75 is sysexits.h's EX_TEMPFAIL -- picked for a stable, documented
+# meaning, not because the rest of this file follows that convention -- and
+# is never returned by any of this script's own explicit exit sites, so a
+# future one accidentally colliding with it would need to literally write the
+# number down.
+EXIT_RETRYABLE_BEFORE_WRITE=75
+# Set to 1 the instant now.md's rename succeeds (Step 7) -- see there for why.
+_WROTE_ENTRY=0
 
-source "$(dirname "$0")/resolve-paths.sh"
-source "$(dirname "$0")/detect-tools.sh"
-source "$(dirname "$0")/bootstrap-dirs.sh"
-source "$(dirname "$0")/log.sh"
-source "$(dirname "$0")/lib-lock.sh"
-source "$(dirname "$0")/lib-staging-lock.sh"
+trap '
+    _err_status=$?
+    log "error" "FAILED at line $LINENO (exit $_err_status)"
+    if [ "$_WROTE_ENTRY" -eq 0 ]; then
+        exit "$EXIT_RETRYABLE_BEFORE_WRITE"
+    fi
+    exit "$_err_status"
+' ERR
+
+# Parameter expansion, not six `dirname` forks (#230/#1056) -- the same
+# pattern session-start-hook.sh, session-end-hook.sh, post-tool-hook.sh and
+# user-prompt-hook.sh already use. A path with no slash in it leaves the
+# filename behind, not a directory; `dirname` answered "." and this must
+# too. This script is always executed, never sourced (confirmed: no other
+# file in this repo sources it), so BASH_SOURCE[0] and $0 agree here --
+# BASH_SOURCE[0] is used for consistency with the hooks' own copy of this
+# pattern.
+_SAVE_SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
+[ "$_SAVE_SCRIPT_DIR" = "${BASH_SOURCE[0]}" ] && _SAVE_SCRIPT_DIR="$(pwd)"
+
+source "$_SAVE_SCRIPT_DIR/resolve-paths.sh"
+
+source "$_SAVE_SCRIPT_DIR/detect-tools.sh"
+source "$_SAVE_SCRIPT_DIR/bootstrap-dirs.sh"
+source "$_SAVE_SCRIPT_DIR/log.sh"
+source "$_SAVE_SCRIPT_DIR/lib-lock.sh"
+source "$_SAVE_SCRIPT_DIR/lib-staging-lock.sh"
+# #1134. A missing file leaves _remember_git_common_dir undefined, which the capture
+# below reads as "could not tell" (state unknown) -- the closed answer, not a crash.
+# Tested first, not `source ... || true`: bash 3.2 (the macOS /bin/bash) ends a
+# non-interactive script outright when `source` cannot find its file.
+if [ -f "$_SAVE_SCRIPT_DIR/lib-git-common-dir.sh" ]; then
+    source "$_SAVE_SCRIPT_DIR/lib-git-common-dir.sh"
+fi
 log "hook" "save-session: PROJECT_DIR=$PROJECT_DIR PIPELINE_DIR=$PIPELINE_DIR PYTHON=$PYTHON REMEMBER_DIR=$REMEMBER_DIR"
+
+# #1134: ask NOW, while PROJECT_DIR is still the checkout it names, which git
+# repository the project belongs to, and hand the answer to the after_save hooks.
+# They run detached: an orchestrator may remove a linked worktree before the
+# git-backup hook fires, or something may re-create the path as a bare stub, and
+# a live lookup from there answers "no repository" -- which the hook used to read
+# as "so REPO_ROOT is not the project", and committed the memory into it. Three
+# states, never an empty string standing for two of them:
+#   repo     REMEMBER_PROJECT_COMMON_DIR is the project's git common dir
+#   none     git says PROJECT_DIR is not inside a repository (a real answer)
+#   unknown  the lookup itself failed -- the hook declines rather than guessing
+_project_git_rc=1
+if declare -F _remember_git_common_dir >/dev/null; then
+    if REMEMBER_PROJECT_COMMON_DIR=$(_remember_git_common_dir "$PROJECT_DIR"); then _project_git_rc=0; else _project_git_rc=$?; fi
+else
+    REMEMBER_PROJECT_COMMON_DIR=""
+fi
+if [ "$_project_git_rc" = 0 ]; then
+    REMEMBER_PROJECT_GIT_STATE=repo
+else
+    REMEMBER_PROJECT_COMMON_DIR=""
+    if [ "$_project_git_rc" = 3 ]; then
+        REMEMBER_PROJECT_GIT_STATE=none
+    else
+        REMEMBER_PROJECT_GIT_STATE=unknown
+        log "git-backup" "could not determine which git repository PROJECT_DIR ($PROJECT_DIR) belongs to; the backup hook will decline to commit until a save can tell"
+    fi
+fi
+export REMEMBER_PROJECT_COMMON_DIR REMEMBER_PROJECT_GIT_STATE
 
 LOCK_DIR="${REMEMBER_DIR}/tmp/save.lock"
 # How long the backgrounded NDC commit waits for the save lock before giving up
@@ -221,6 +297,14 @@ marker_write_ok() {
 NOW_DAY_FILE="${REMEMBER_DIR}/tmp/now-day"
 LAST_SAVE_FILE="${REMEMBER_DIR}/tmp/last-save.json"
 COOLDOWN_MARKER="${REMEMBER_DIR}/tmp/last-save-ts"
+# #1056 gap 1's second defence: written right before Step 7's save-position
+# call, the one write that can fail AFTER now.md's append already succeeded.
+# A caller this file's own EXIT_RETRYABLE_BEFORE_WRITE cannot gate -- a human
+# re-running `save-session.sh --force` by hand, or a later cooldown tick --
+# would otherwise re-extract and re-summarize the same unadvanced span into a
+# SECOND now.md entry. Resolved at the top of every invocation, before this
+# run touches anything of its own; see there.
+PENDING_POSITION_MARKER="${REMEMBER_DIR}/tmp/pending-position"
 TODAY_DATE=$(_remember_date +%Y-%m-%d)
 CLEANUP_FILES=()
 # The trap below REPLACES the cleanup trap lib-memory-dir.sh installed for
@@ -313,6 +397,33 @@ else
     else
         debug_enabled 1 && log "lock" "another save holds the lock, skipping"
         exit 0
+    fi
+fi
+
+# Resolve any pending-position marker left by a PREVIOUS run's half-success
+# (#1056 gap 1's second defence -- see PENDING_POSITION_MARKER's own comment
+# above) before this run touches anything of its own. Under the save.lock
+# already held above, and independent of which session THIS invocation is
+# about to process: the marker names its own session/position/envelope, and
+# resolving it here means a stuck one from session A does not wait for
+# session B to invoke this script.
+if [ -f "$PENDING_POSITION_MARKER" ]; then
+    _pend_session="" ; _pend_position="" ; _pend_envelope=""
+    IFS=$'\t' read -r _pend_session _pend_position _pend_envelope < "$PENDING_POSITION_MARKER" 2>/dev/null || true
+    if [ -n "$_pend_session" ] && [ -n "$_pend_position" ] && [ -n "$_pend_envelope" ]; then
+        log "write" "recovering an interrupted position write from a previous run (session ${_pend_session}, position ${_pend_position}) -- now.md already holds that entry; only its position record was missing"
+        if (cd "$PIPELINE_DIR" && _remember_run_python -m pipeline.shell save-position "$LAST_SAVE_FILE" "$_pend_session" "$_pend_position" "$_pend_envelope"); then
+            rm -f "$PENDING_POSITION_MARKER" 2>/dev/null
+        else
+            log "write" "WARNING: could not recover the pending position marker at $PENDING_POSITION_MARKER -- will retry on the next invocation"
+        fi
+    else
+        # Unreadable or only partially written -- cannot safely replay a
+        # garbled session id or position (it could advance the WRONG
+        # session's cursor). Drop it rather than loop on it forever; the
+        # worst case is one already-saved entry whose position lags, which
+        # is exactly the state this run started in before this block existed.
+        rm -f "$PENDING_POSITION_MARKER" 2>/dev/null
     fi
 fi
 
@@ -713,8 +824,8 @@ cd "$PIPELINE_DIR" && _remember_run_python -m pipeline.shell build-prompt "$EXTR
 [ ! -s "$TMP_PROMPT" ] && { log "prompt" "ERROR: empty"; exit 1; }
 grep -q '{{TIME}}\|{{BRANCH}}\|{{LAST_ENTRY}}\|{{EXTRACT}}' "$TMP_PROMPT" && { log "prompt" "ERROR: unsubstituted placeholders in prompt"; exit 1; }
 
-# --- Step 4+5: Call Haiku (the claude -p invocation lives only in pipeline/haiku.py) ---
-log "haiku" "calling (branch: $BRANCH)"
+# --- Step 4+5: Call the summarizer (the claude -p invocation lives only in pipeline/summarizer.py) ---
+log "summarizer" "calling (branch: $BRANCH)"
 HAIKU_STDERR=$(mktemp "${TMPDIR:-/tmp}"/remember-haiku-err-XXXXXX)
 CLEANUP_FILES+=("$HAIKU_STDERR")
 
@@ -730,6 +841,34 @@ CLEANUP_FILES+=("$HAIKU_STDERR")
 FAILURE_MARKER="${REMEMBER_DIR}/tmp/last-summary-failure"
 MAX_FAILURES=$(config ".thresholds.max_summary_failures" 3)
 if [ -z "$MAX_FAILURES" ] || [ "${MAX_FAILURES#*[!0-9]}" != "$MAX_FAILURES" ]; then MAX_FAILURES=3; fi
+
+# #1052: a reject gate (validate's "not an entry header", or the summarizer's
+# own refusal/clarification) is a SUCCESSFUL call that discards real work --
+# the counter above only ever caught a FAILED one. Until now the position
+# advanced past a rejected span immediately, so a span the model refused
+# once was gone for good, never retried. Same shape as record_summary_failure
+# above, deliberately a SEPARATE marker/threshold -- doctor.sh's own #1084
+# comment already treats "a failed call" and "a successful call that
+# discarded its own output" as different failure classes, and sharing one
+# counter would let a rejection trip the other one's threshold early, or
+# vice versa. Count consecutive rejections of the SAME (session,
+# start-of-span) pair and, past thresholds.max_rejected_retries, give up --
+# park the raw, unsummarized span text (not just the model's refusal) where
+# it can be found, and advance.
+#
+# Final-review finding: 0 used to mean "retry forever" here too (the same
+# convention as MAX_FAILURES) -- but a span the model always refuses then
+# blocks every LATER span in the session as well, forever, which is worse
+# than the #1052 bug this whole mechanism exists to fix. Disallowed below:
+# 0 is clamped to the default instead, with a log line, the same way an
+# unparsable value already is just above.
+REJECTED_MARKER="${REMEMBER_DIR}/tmp/last-rejected-span"
+MAX_REJECTIONS=$(config ".thresholds.max_rejected_retries" 3)
+if [ -z "$MAX_REJECTIONS" ] || [ "${MAX_REJECTIONS#*[!0-9]}" != "$MAX_REJECTIONS" ]; then MAX_REJECTIONS=3; fi
+if [ "$MAX_REJECTIONS" -eq 0 ]; then
+    log "config" "thresholds.max_rejected_retries is 0 ('retry forever') -- that would stall this session's saving entirely on a span the model always refuses, so using the default (3) instead"
+    MAX_REJECTIONS=3
+fi
 
 # #583: every save-position call site below this point runs only once
 # EXCHANGE_COUNT -gt 0 (the EXCHANGE_COUNT -eq 0 branch above already
@@ -766,7 +905,15 @@ record_summary_failure() {
         read -r _prev_span_id _prev_count < "$FAILURE_MARKER" || true
         if [ -z "$_prev_count" ] || [ "${_prev_count#*[!0-9]}" != "$_prev_count" ]; then _prev_count=0; fi
     fi
-    _span_id="${SESSION_ID}:${POSITION}"
+    # Final-review finding (adjacent to the #1052 rejection-counter fix
+    # below): keyed on $SKIP_LINES, the span's START, not $POSITION (the
+    # transcript's current END) -- in a live session $POSITION grows on
+    # every later save, so a key built from it never matches twice and this
+    # counter would never actually escalate. $SKIP_LINES is set once by the
+    # extract step and never reassigned afterwards (see the #583 comment
+    # above save_position_span), so it stays stable across every retry of
+    # the SAME span.
+    _span_id="${SESSION_ID}:${SKIP_LINES}"
     if [ "$_prev_span_id" = "$_span_id" ]; then
         # 10# after the case (#332): a truncated marker read back as "08"
         # would abandon this branch, and the branch is what escalates.
@@ -776,12 +923,90 @@ record_summary_failure() {
     fi
 
     if [ "$_count" -ge "$MAX_FAILURES" ]; then
-        log "haiku" "WARNING: ${_count} consecutive failures on this span -- dropping it unsummarized and advancing position -> $POSITION (see thresholds.max_summary_failures)"
+        log "summarizer" "WARNING: ${_count} consecutive failures on this span -- dropping it unsummarized and advancing position -> $POSITION (see thresholds.max_summary_failures)"
         save_position_span
         rm -f "$FAILURE_MARKER"
     elif marker_write_ok "$FAILURE_MARKER" summary; then
         echo "$_span_id $_count" > "$FAILURE_MARKER"
-        log "haiku" "failure ${_count}/${MAX_FAILURES} on this span -- will retry next run"
+        log "summarizer" "failure ${_count}/${MAX_FAILURES} on this span -- will retry next run"
+    fi
+}
+
+# Sibling of record_summary_failure, same shape, deliberately a separate
+# marker/threshold (see the #1052 comment above REJECTED_MARKER): that
+# function counts a FAILED call; this one counts a SUCCESSFUL call whose
+# reply was rejected (not an entry header, or the model refusing outright).
+#
+# Unlike the refusal text, which keep_rejected_text parks unconditionally on
+# every rejection, the RAW unsummarized span -- $EXTRACT_FILE -- is only
+# worth parking once retrying has given up on it: parking it on every single
+# rejection would mean re-parking the same span's extract while it is still
+# being retried.
+#
+# Final-review finding: the span-id used to be keyed on $POSITION, which is
+# the transcript's CURRENT END (extract.py's total_lines), not the span's
+# START -- in a live session every LATER save sees a longer transcript, so
+# $POSITION differs on every attempt and this counter never sees the same
+# span-id twice. The count reset to 1 every time, the span was never parked,
+# and nothing LATER from that session was ever saved while the model kept
+# refusing: worse than the original #1052 bug this mechanism exists to fix.
+# $SKIP_LINES is the span's START (extract.py's used_skip_lines, == the last
+# SAVED position for this session) and is set once by the extract step and
+# never reassigned afterwards (see the #583 comment above save_position_span)
+# -- stable across every retry of the SAME span, which is what a "same span"
+# counter actually needs.
+record_rejected_span() {
+    local _tag="$1"
+    _prev_span_id=""
+    _prev_count=0
+    if [ -f "$REJECTED_MARKER" ]; then
+        read -r _prev_span_id _prev_count < "$REJECTED_MARKER" || true
+        if [ -z "$_prev_count" ] || [ "${_prev_count#*[!0-9]}" != "$_prev_count" ]; then _prev_count=0; fi
+    fi
+    _span_id="${SESSION_ID}:${SKIP_LINES}"
+    if [ "$_prev_span_id" = "$_span_id" ]; then
+        # 10# for the same reason record_summary_failure reads its own
+        # counter this way (#332): a truncated marker read back as "08"
+        # would abandon this branch, and the branch is what escalates.
+        _count=$(( 10#$_prev_count + 1 ))
+    else
+        _count=1
+    fi
+
+    # Final-review finding: if a rejection happens on the session's LAST
+    # flush (session-end's --force recovery), no LATER save exists to retry
+    # it -- waiting for $MAX_REJECTIONS consecutive rejections before parking
+    # would simply lose the span, never park it at all. $FORCE is this
+    # invocation's own flag, set once from argv and never reassigned, so it
+    # is already known here whether a later retry can even happen.
+    if [ "$_count" -ge "$MAX_REJECTIONS" ] || [ "$FORCE" = true ]; then
+        _dropped_dir="${REMEMBER_DIR}/tmp"
+        mkdir -p "$_dropped_dir" 2>/dev/null
+        _dropped_file="${_dropped_dir}/dropped-span-$(_remember_date +%Y%m%d-%H%M%S)-$$.md"
+        if [ "$FORCE" = true ] && [ "$_count" -lt "$MAX_REJECTIONS" ]; then
+            _give_up_why="rejected on the session's final flush (--force) -- no later save exists to retry it, so giving up now at ${_count}/${MAX_REJECTIONS} rejections rather than waiting for retries that will never come"
+        else
+            _give_up_why="${_count} consecutive rejections on this span"
+        fi
+        # report_error, not log() alone (same #694 shape as the call-haiku
+        # failure above): giving up on a span is exactly the silent failure
+        # hook-errors.log exists for, and doctor.sh's own "Dropped summarizer
+        # spans" section reports against it.
+        if [ -n "${EXTRACT_FILE:-}" ] && cp "$EXTRACT_FILE" "$_dropped_file" 2>/dev/null; then
+            report_error "$_tag" "WARNING: ${_give_up_why} -- giving up, raw span text kept at $_dropped_file -- advancing position -> $POSITION (see thresholds.max_rejected_retries)"
+        else
+            report_error "$_tag" "WARNING: ${_give_up_why} -- giving up, advancing position -> $POSITION (could not park raw span text; see thresholds.max_rejected_retries)"
+        fi
+        save_position_span
+        rm -f "$REJECTED_MARKER"
+        # Keep the last 20; these are diagnostic, not memory -- same
+        # retention keep_rejected_text already applies to tmp/rejected-*.md.
+        ls -t "${_dropped_dir}"/dropped-span-*.md 2>/dev/null | tail -n +21 | while read -r _old; do
+            rm -f "$_old"
+        done
+    elif marker_write_ok "$REJECTED_MARKER" rejected; then
+        echo "$_span_id $_count" > "$REJECTED_MARKER"
+        log "$_tag" "rejected ${_count}/${MAX_REJECTIONS} on this span -- will retry next run"
     fi
 }
 
@@ -800,12 +1025,12 @@ HAIKU_VARS=$(cd "$PIPELINE_DIR" && _remember_run_python -m pipeline.shell call-h
         # Declined, not failed: no failure is recorded and the position stays
         # put, so this span is summarized by a later run. Logged as its own word
         # so `grep DECLINED` finds it — a cap that fires has to be visible.
-        log "haiku" "DECLINED: $(head -1 "$HAIKU_STDERR")"
+        log "summarizer" "DECLINED: $(head -1 "$HAIKU_STDERR")"
         exit 0
     fi
     # report_error, not log() alone (#694): log() only reaches the daily
     # narrative log, and the CLI's own failure detail -- already dug out of
-    # its stdout JSON by pipeline/haiku.py's _failure_detail() and printed
+    # its stdout JSON by pipeline/summarizer.py's _failure_detail() and printed
     # here by `pipeline.shell call-haiku`'s own stderr handler -- is exactly
     # the diagnosis an operator needs when saves silently stop working.
     # Without this, hook-errors.log (what /memory:doctor tails, and what a
@@ -813,18 +1038,25 @@ HAIKU_VARS=$(cd "$PIPELINE_DIR" && _remember_run_python -m pipeline.shell call-h
     # -- an expired token, an exhausted balance, a rate limit -- sat in a
     # second log file nobody was looking at (#693: 12 occurrences over
     # several days before anyone found it).
-    report_error "haiku" "ERROR: $(head -1 "$HAIKU_STDERR")"; record_summary_failure; exit 1
+    report_error "summarizer" "ERROR: $(head -1 "$HAIKU_STDERR")"; record_summary_failure; exit 1
 }
 
 assign_kv <<< "$HAIKU_VARS"
 CLEANUP_FILES+=("$HAIKU_TEXT_FILE")
+# Which model actually ran this call (#1055): MODEL is printed by
+# pipeline.shell's call-haiku subcommand (pipeline/summarizer.py resolves
+# it -- REMEMBER_MODEL, or the "haiku" default -- for the claude route, and
+# reports "codex default" for the codex route, which passes no model flag
+# at all). Logged once per call so a Sonnet or Codex user's log says which
+# model ran, not just a tag that used to name neither.
+log "summarizer" "model: ${MODEL:-unknown}"
 log_usage "tokens" "$TK_IN" "$TK_OUT" "$TK_CACHE" "$TK_COST"
 
 HAIKU_TEXT=$(cat "$HAIKU_TEXT_FILE")
 # report_error, not log() alone -- same #694 shape as the call-haiku
 # failure above: an empty summary is a real, reportable failure and must
 # reach hook-errors.log rather than only the daily narrative log.
-[ -z "$HAIKU_TEXT" ] && { report_error "haiku" "ERROR: empty response"; record_summary_failure; exit 1; }
+[ -z "$HAIKU_TEXT" ] && { report_error "summarizer" "ERROR: empty response"; record_summary_failure; exit 1; }
 
 # Park a discarded reply where it can be read later. Three callers now (format
 # validator, reject gate, NDC compression) — one copy each drifts, so it lives
@@ -876,12 +1108,16 @@ if [ "$IS_SKIP" != "true" ]; then
         #
         # Dropped rather than kept, but never destroyed: the text goes to
         # tmp/rejected-*.md, so nothing is lost, it simply does not enter the
-        # compression chain. The position still advances, exactly as a SKIP
-        # does, or this span would be re-summarized on every run forever.
+        # compression chain. #1052: the position does NOT advance on the
+        # spot any more -- see record_rejected_span below, which retries the
+        # span up to thresholds.max_rejected_retries times before giving up.
         log "validate" "REJECTED (not an entry header): $(echo "$FIRST_LINE" | head -c 80)"
         keep_rejected_text "$HAIKU_TEXT_FILE" "validate"
-        save_position_span
-        log "validate" "position -> $POSITION"
+        # #1052: bounded retry, not an unconditional advance -- see
+        # record_rejected_span above. Its own logging covers what used to be
+        # the "position -> $POSITION" line here, since the position may not
+        # have moved at all.
+        record_rejected_span "validate"
         rm -f "$FAILURE_MARKER"
         exit 0
     else
@@ -926,21 +1162,33 @@ if [ "$IS_SKIP" = "true" ]; then
     # stops growing, and max_summary_failures never notices because that counts
     # hard errors and this call succeeded.
     if [ "${IS_REJECTED:-false}" = "true" ]; then
-        log "haiku" "REJECTED (provider: ${PROVIDER:-claude}; not a summary -- refusal or clarification): $(head -c 80 "$HAIKU_TEXT_FILE" 2>/dev/null)"
-        keep_rejected_text "$HAIKU_TEXT_FILE" "haiku"
+        log "summarizer" "REJECTED (provider: ${PROVIDER:-claude}; not a summary -- refusal or clarification): $(head -c 80 "$HAIKU_TEXT_FILE" 2>/dev/null)"
+        keep_rejected_text "$HAIKU_TEXT_FILE" "summarizer"
+        # #1052: distinct from the plain-SKIP path below -- a rejection
+        # discards real work, so it gets the bounded retry (see
+        # record_rejected_span above), not an unconditional save_position_span.
+        record_rejected_span "summarizer"
+        rm -f "$FAILURE_MARKER"
+        exit 0
     fi
     # provider is logged here (#461): a plain "SKIP" is ambiguous about which
     # route declined once more than one summarizer exists (#460) -- a bare
     # host guess from the branch name or the log's surrounding lines would be
     # reconstruction, the exact failure mode #443's envelope field exists to
     # avoid. This is the value the call itself reported using.
-    log "haiku" "SKIP (provider: ${PROVIDER:-claude}) -- position -> $POSITION"
+    log "summarizer" "SKIP (provider: ${PROVIDER:-claude}) -- position -> $POSITION"
     save_position_span
     # A SKIP is a successful summarization (the model judged the span not worth
     # recording) and it advances the position, so it must clear the failure
     # count too — otherwise a stale count survives and a later single failure
-    # trips the give-up threshold early.
-    rm -f "$FAILURE_MARKER"
+    # trips the give-up threshold early. #1052: same reasoning for the
+    # rejection counter -- a SKIP on a DIFFERENT span than the one that was
+    # previously rejected would leave REJECTED_MARKER stale otherwise (in
+    # practice the span-id comparison in record_rejected_span already
+    # protects against a stale marker misattributing itself to a later span,
+    # but clearing it explicitly here matches FAILURE_MARKER's own hygiene
+    # rather than relying on that alone).
+    rm -f "$FAILURE_MARKER" "$REJECTED_MARKER"
     exit 0
 fi
 
@@ -1028,9 +1276,29 @@ APPEND_ERR=$({ printf '\n' && cat "$HAIKU_TEXT_FILE"; } 2>&1 >> "$APPEND_TMP") \
 APPEND_ERR=$(mv "$APPEND_TMP" "$MEMORY_FILE" 2>&1) \
     || append_failed "commit failed: ${APPEND_ERR:-unknown error}"
 log "write" "appended (provider: ${PROVIDER:-claude}): $(head -1 "$HAIKU_TEXT_FILE" | cut -c1-80)"
+# Set the INSTANT the rename above succeeds, before save_position_span runs
+# (#1056 gap 1): if save_position_span itself is what hits an unexpected
+# failure -- the ERR trap's own exact scenario, fork/resource exhaustion
+# during the app-restart pile-up #1056 exists to rescue -- this flag is
+# already 1, so the trap at the top of this file exits with the ORDINARY
+# code rather than EXIT_RETRYABLE_BEFORE_WRITE. A caller retrying blindly on
+# that code would re-extract and re-summarize this SAME span, now already
+# sitting in now.md, into a second entry.
+_WROTE_ENTRY=1
+# Second, independent defence for a retry this process's own exit code
+# cannot gate (a human re-running --force by hand, a later cooldown tick):
+# record what is about to be committed BEFORE attempting it, so a crash
+# between here and the rm below leaves a trail the NEXT invocation's own
+# resolve-pending-marker block (see PENDING_POSITION_MARKER above) can
+# finish without touching now.md again.
+printf '%s\t%s\t%s\n' "$SESSION_ID" "$POSITION" "$ENVELOPE" > "$PENDING_POSITION_MARKER" 2>/dev/null || true
 save_position_span
+rm -f "$PENDING_POSITION_MARKER" 2>/dev/null
 log "write" "position -> $POSITION"
-rm -f "$FAILURE_MARKER"
+# #1052: same hygiene as FAILURE_MARKER just above -- an accepted summary
+# must not leave a primed rejection counter behind for whatever span comes
+# next.
+rm -f "$FAILURE_MARKER" "$REJECTED_MARKER"
 
 # --- Dispatch: after_save ---
 dispatch "after_save"
@@ -1222,7 +1490,7 @@ if [ "$RUN_NDC" = true ]; then
                 # log line. now.md is left intact so the next round retries.
                 #
                 # #597: IS_REJECTED alone is not enough. DEFAULT_REJECT_PATTERN
-                # (pipeline/haiku.py) is anchored to English refusal stems, and
+                # (pipeline/summarizer.py) is anchored to English refusal stems, and
                 # #593 put the reply in the conversation's OWN language into
                 # now.md in ordinary use for the first time -- a Chinese,
                 # French, Spanish, German or Japanese refusal comes back with

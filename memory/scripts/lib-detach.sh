@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # lib-detach.sh - shared "launch detached, no visible console" helpers (#1002)
 #
 # On Windows 11 with Windows Terminal as the default terminal, a plain
@@ -22,16 +22,20 @@
 # with this route. docs/windows.md says so; #1002's own reporter is asked
 # to confirm.
 #
-# CALLERS: only post-tool-hook.sh's save wires into this file today -- the
-# one site the reporter actually measured flashing a console every few
-# minutes. The other three sites (SessionStart's consolidation,
-# SessionEnd's self-redetach, the Antigravity Stop hook's save) are
-# tracked in #1006 rather than wired here: SessionStart has no compiled
-# release-tree budget left to absorb it, and wiring SessionEnd surfaced a
-# real regression under review -- a wscript-launched child does not
-# inherit the parent's stdin the way `nohup ... &` does, so SessionEnd
-# would lose the hook's own JSON payload on the hidden route. Those three
-# keep their unchanged nohup lines, so they still flash a console.
+# CALLERS: post-tool-hook.sh's save sources this file directly (the one
+# site the reporter actually measured flashing a console every few
+# minutes). SessionStart's consolidation (#1006) reaches it indirectly,
+# through scripts/consolidation-launch.sh -- a separate, non-hook file
+# that sources this one in ITS OWN process, so lib-detach.sh's compiled
+# body is never inlined into session-start-hook.sh's own output (which
+# has no release-tree byte budget left to absorb it; see that file's own
+# call-site comment). SessionEnd's self-redetach and the Antigravity Stop
+# hook's save remain unwired and tracked in #1006: wiring SessionEnd
+# surfaced a real regression under review -- a wscript-launched child
+# does not inherit the parent's stdin the way `nohup ... &` does, so
+# SessionEnd would lose the hook's own JSON payload on the hidden route.
+# Those two keep their unchanged nohup lines, so they still flash a
+# console.
 
 # _remember_is_windows: true under MSYS2 or Cygwin on Windows, matching how
 # the rest of this plugin already detects Windows (docs/windows.md's
@@ -53,7 +57,11 @@ _remember_is_windows() {
 #
 # Launches CMD... detached with stdout+stderr appended to OUTFILE (use
 # /dev/null to discard) and stdin from /dev/null, via a hidden wscript.exe
-# launcher so Windows Terminal never allocates a console for it. Returns 1
+# launcher so Windows Terminal never allocates a console for it. (#1132: MSYS
+# rewrites a literal /dev/null argument to "nul" before it reaches
+# wscript.exe, so a /dev/null OUTFILE or PIDFILE is handed over as an EMPTY
+# string instead -- never converted -- which lib-detach-pidwrap.sh reads as
+# "skip this step"; no file named nul is created.) Returns 1
 # (do nothing further -- caller falls back to its own nohup line) whenever
 # the hidden route cannot be set up: wscript.exe or cygpath missing, or the
 # shipped VBS/pidwrap assets are not where this file expects them.
@@ -228,27 +236,149 @@ _remember_detach_windows() {
     return "$_rc"
 }
 
+# _remember_detach_windows_wsh_disabled: true when Windows Script Host
+# itself has been disabled by machine or user policy (HKLM/HKCU
+# \Software\Microsoft\Windows Script Host\Settings -> Enabled=0, a
+# common hardening setting -- #1104). wscript.exe does NOT fail silently
+# in that case: it raises a MODAL dialog ("Windows Script Host access is
+# disabled on this machine...") that stays on screen until clicked or
+# this file's own watchdog kills it, recurring every 5-60 minutes
+# depending on which verdict the cache below ends up publishing. Probing
+# the policy first, before ever invoking wscript.exe, avoids the dialog
+# outright rather than merely bounding how often it reappears.
+#
+# reg.exe missing (conceivable on a minimal Git Bash install) is treated
+# as "can't tell" -- return 1 (not disabled) immediately and let the
+# existing checks decide, same as before this function existed; this is
+# a strictly additive probe, never a new way to block the hidden route.
+#
+# HKLM is checked before HKCU, but this function does NOT implement real
+# HKLM/HKCU precedence -- it treats EITHER hive reporting Enabled=0 as
+# disabled, unconditionally (#1104 review round 2). A real-world host can
+# have HKLM Enabled=0 (machine policy) with HKCU Enabled=1 (the user
+# re-enabled WSH for themselves); several independent, long-standing,
+# non-Microsoft security/hardening sources (SANS ISC, "The 10
+# Commandments for Windows") describe a documented-by-convention
+# `IgnoreUserSettings` DWORD under the HKLM key that, when set to 1,
+# makes the machine value override a conflicting HKCU one -- implying
+# that WITHOUT it, HKCU's Enabled=1 actually wins and WSH still runs for
+# that user. CONFIRMED-NOT: no Microsoft-authored documentation (current
+# learn.microsoft.com, the TechNet archive Scripting Guide, or the Policy
+# CSP ADMX_Scripts reference) states this precedence rule or mentions
+# `IgnoreUserSettings` at all -- only that Enabled=0 can be set in either
+# hive, for either scope (TechNet archive, "Disabling Windows Script
+# Host", https://learn.microsoft.com/previous-versions/tn-archive/ee198684).
+# Implementing the community-described precedence on unconfirmed grounds
+# risks the opposite failure from #1104's own report: a WSH-working user
+# silently losing the hidden route and getting the flashing console every
+# save. So this function stays on the CONSERVATIVE side instead: any
+# Enabled=0 anywhere skips the hidden route, even in the one case where a
+# real host might have actually re-enabled WSH for that user via HKCU.
+#
+# MSYS2_ARG_CONV_EXCL='*' stops Git Bash's own argv-rewriting from
+# turning "/v" into a path before reg.exe ever sees it. Output is
+# trimmed of trailing \r (reg.exe is a native Windows tool; its output
+# is CRLF) before awk looks for the "Enabled" value line.
+#
+# ASSUMED, not verified against a real non-English-locale Windows host
+# (#1104 audit): the registry value NAME ("Enabled") and reg.exe's own
+# type token ("REG_DWORD") and hex-formatted value ("0x0") are stored/
+# token strings, not resource-string-translated UI text, so this
+# should hold regardless of the host's display language -- but no CI
+# leg runs a non-English Windows locale to confirm it.
+_remember_detach_windows_wsh_disabled() {
+    command -v reg.exe >/dev/null 2>&1 || return 1
+    local _wsh_path _wsh_val
+    for _wsh_path in 'HKLM\Software\Microsoft\Windows Script Host\Settings' \
+                      'HKCU\Software\Microsoft\Windows Script Host\Settings'; do
+        # #1104 review (MEDIUM): tolower($1) rather than a bare /Enabled/
+        # substring match -- reg.exe value NAMES are case-insensitive, so
+        # an admin-created lowercase "enabled" value still reports the
+        # policy. The accepted VALUES below cover both the REG_DWORD
+        # shape reg.exe prints ("0x0") and the REG_SZ shape a hardening
+        # guide commonly uses instead ("0") -- WSH itself honours either
+        # type for this value, so the probe must too.
+        _wsh_val=$(MSYS2_ARG_CONV_EXCL='*' reg.exe query "$_wsh_path" /v Enabled 2>/dev/null \
+            | tr -d '\r' | awk 'tolower($1) == "enabled" {print $NF}')
+        # if/[ ] rather than a case statement: this repo's own release-tree
+        # scanner (#898/#900) mis-parses `case` and blocks a release on it.
+        if [ "$_wsh_val" = "0x0" ] || [ "$_wsh_val" = "0" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 _remember_detach_windows_impl() {
     local outfile pidfile
     outfile="$1"
     pidfile="$2"
     shift 2
 
+    # #1132: MSYS rewrites a literal /dev/null argument to "nul" on its way
+    # into wscript.exe, and lib-detach-pidwrap.sh then created a real file
+    # called nul. An empty argument is never converted (and the VBS QuoteArg
+    # passes it through as ""), and pidwrap treats empty as skip.
+    [ "$outfile" = "/dev/null" ] && outfile=""
+    [ "$pidfile" = "/dev/null" ] && pidfile=""
+
     local lib_dir
     lib_dir="${BASH_SOURCE[0]%/*}"
     [ "$lib_dir" = "${BASH_SOURCE[0]}" ] && lib_dir="$(pwd)"
 
-    local vbs pidwrap
+    local vbs ps1 pidwrap
     vbs="$lib_dir/windows-hidden-run.vbs"
+    ps1="$lib_dir/windows-hidden-run.ps1"
     pidwrap="$lib_dir/lib-detach-pidwrap.sh"
-    [ -f "$vbs" ] || return 1
     [ -f "$pidwrap" ] || return 1
-    command -v wscript.exe >/dev/null 2>&1 || return 1
     command -v cygpath >/dev/null 2>&1 || return 1
 
-    local vbs_win
-    vbs_win="$(cygpath -w "$vbs" 2>/dev/null)" || return 1
-    [ -n "$vbs_win" ] || return 1
+    # #1149: which hidden launchers this host can reach. VBScript is the
+    # one #1002 was built on; Windows is phasing it out (every run already
+    # logs a VBScriptDeprecationAlert event, and the VBSCRIPT capability is
+    # off by default from about 2027), so a PowerShell launcher backs it up:
+    # tried when wscript.exe is missing, WSH is disabled, or the VBS launch
+    # fails outright. REMEMBER_DETACH_LAUNCHER picks the order: "vbs" =
+    # VBScript only, "powershell" = PowerShell first then VBScript, anything
+    # else or unset = VBScript first then PowerShell.
+    local launcher="${REMEMBER_DETACH_LAUNCHER:-}"
+    local have_vbs=0 have_ps=0
+    if [ -f "$vbs" ] && command -v wscript.exe >/dev/null 2>&1 \
+        && ! _remember_detach_windows_wsh_disabled; then
+        have_vbs=1
+    fi
+    if [ "$launcher" != "vbs" ] && [ -f "$ps1" ] \
+        && command -v powershell.exe >/dev/null 2>&1; then
+        have_ps=1
+    fi
+
+    # #1146: wscript.exe reads ANY argument starting with two slashes as one
+    # of its own host options (//B, //Nologo ...), rejects an unknown one and
+    # shows a modal "Unknown option" dialog. Under Git Bash a UNC project dir
+    # is spelled //host/share/..., so OUTFILE and PIDFILE can start with two
+    # slashes. cygpath -w turns that into the backslash form, which no host
+    # reads as an option. Only that form is converted: drive-letter and
+    # relative paths keep the exact shape #1002 shipped. A path that cannot
+    # be converted means no hidden route (the caller's nohup line runs).
+    if [ "${outfile#//}" != "$outfile" ]; then
+        outfile="$(cygpath -w "$outfile" 2>/dev/null)" || return 1
+        [ -n "$outfile" ] || return 1
+    fi
+    if [ "${pidfile#//}" != "$pidfile" ]; then
+        pidfile="$(cygpath -w "$pidfile" 2>/dev/null)" || return 1
+        [ -n "$pidfile" ] || return 1
+    fi
+
+    local vbs_win="" ps1_win=""
+    if [ "$have_vbs" = 1 ]; then
+        vbs_win="$(cygpath -w "$vbs" 2>/dev/null)" || have_vbs=0
+        [ -n "$vbs_win" ] || have_vbs=0
+    fi
+    if [ "$have_ps" = 1 ]; then
+        ps1_win="$(cygpath -w "$ps1" 2>/dev/null)" || have_ps=0
+        [ -n "$ps1_win" ] || have_ps=0
+    fi
+    [ "$have_vbs" = 1 ] || [ "$have_ps" = 1 ] || return 1
 
     local bash_path bash_win
     bash_path="$(command -v bash)" || return 1
@@ -339,7 +469,44 @@ _remember_detach_windows_impl() {
     # force a real watchdog kill deterministically, in well under a
     # second, rather than waiting out the production bound.
     local _watchdog_secs="${_REMEMBER_DETACH_WIN_WATCHDOG_SECS:-15}"
-    wscript.exe //B "$vbs_win" "$bash_win" "$pidwrap" "$outfile" "$pidfile" "${real_cmd[@]}" >/dev/null 2>&1 &
+    # #1149: run each reachable launcher under the same bound, in order. A
+    # non-zero exit (launcher could not run at all) moves on to the next
+    # one; rc=137 (this watchdog fired) does NOT -- a killed launcher may
+    # already have started the command, and a second launch would double it.
+    # PowerShell is handed a placeholder for an empty OUTFILE/PIDFILE because
+    # an empty argv entry is not guaranteed to survive its -File parsing;
+    # lib-detach-pidwrap.sh reads the placeholder as "skip", same as empty.
+    local _order="vbs ps" _step _rc=1
+    [ "$launcher" = "powershell" ] && _order="ps vbs"
+    for _step in $_order; do
+        if [ "$_step" = "vbs" ]; then
+            [ "$have_vbs" = 1 ] || continue
+            _remember_detach_windows_bounded "$_watchdog_secs" \
+                wscript.exe //B "$vbs_win" "$bash_win" "$pidwrap" "$outfile" "$pidfile" "${real_cmd[@]}"
+        else
+            [ "$have_ps" = 1 ] || continue
+            local _o="$outfile" _p="$pidfile"
+            [ -n "$_o" ] || _o="@@null@@"
+            [ -n "$_p" ] || _p="@@null@@"
+            _remember_detach_windows_bounded "$_watchdog_secs" \
+                powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$ps1_win" \
+                "$bash_win" "$pidwrap" "$_o" "$_p" "${real_cmd[@]}"
+        fi
+        _rc=$?
+        [ "$_rc" -eq 0 ] && return 0
+        [ "$_rc" -eq 137 ] && return 137
+    done
+    return "$_rc"
+}
+
+# _remember_detach_windows_bounded SECS CMD...: run CMD in the foreground
+# bounded by a bash watchdog (see the long comment above its caller for why
+# a hard bound and why not `timeout`), returning its exit status, or 137 if
+# the watchdog killed it.
+_remember_detach_windows_bounded() {
+    local _watchdog_secs="$1"
+    shift
+    "$@" >/dev/null 2>&1 &
     local wscript_pid=$!
     # The watchdog's own stdout/stderr must be redirected away from
     # whatever this function's own caller inherited (a pipe, in the test

@@ -7,6 +7,286 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-05 — Windows background saves get quieter, and saved notes follow your language
+
+### Changed
+
+- Changed #1147: three fewer process spawns on a warm SessionStart (29 to 26 in the spawn-counting harness): no `rm` of an absent `save-session.pid`, no `mktemp` for the session-store pointer, and one `rm` instead of two for the dispatcher scratch files. The remaining items from the report are left as they are for now (see the pull request).
+
+- Changed: the Windows hidden background launch no longer depends on VBScript alone. A PowerShell launcher (`scripts/windows-hidden-run.ps1`) now backs up `windows-hidden-run.vbs` when `wscript.exe` is missing, Windows Script Host is disabled, or the VBScript launch fails, and `REMEMBER_DETACH_LAUNCHER=powershell` makes it the first choice to stop the `VBScriptDeprecationAlert` (Event 4096) log entries (#1149).
+
+### Fixed
+
+- save-session prompt (#1145): dropped the "e.g. Chinese conversation -> Chinese entry" example that flipped English sessions to Chinese, and told the model the previous entry is not a language signal. The entry now follows the language the human writes in (English by default), never the previous entry or quoted tool/web output.
+
+- Fixed: on Windows, a project directory on a UNC path (for example a repo on a `wsl.localhost` share) made every background save show a Windows Script Host "Unknown option" dialog, because the log/pid path started with `//` and WSH read it as a host option; `_remember_detach_windows` now converts such a path with `cygpath -w` first (#1146).
+
+- Fixed #1148: shipped scripts now start with `#!/usr/bin/env bash` instead of `#!/bin/bash`, so the after-tool save, the SessionStart consolidation and the `hooks.d` git hooks (all started directly, so the kernel reads the shebang) run on systems with no `/bin/bash`, such as NixOS.
+
+## [0.46.0] - 2026-11-28 — Pick which memory files load at start, and the save-lock change is rolled back
+
+### Added
+
+- Added a `session_start_files` setting that chooses which memory files Claude
+  is given when a session starts. Your memory lives in six files (`identity`,
+  `core`, `today`, `now`, `recent`, `archive`) and all six are read at every
+  start, which is too much if your daily notes grow long. Set for example
+  `"session_start_files": ["now"]` in `.remember/config.json` to start each
+  session with only your current notes; the other files stay on disk, are named
+  at session start, and Claude can still search them when asked. Leave it out
+  and nothing changes. A name that is not one of the six is ignored with a
+  warning in the log (and if the value is not a plain list of names, or none is
+  valid, all six are used, so a typo can never blank your memory); `[]` means
+  start with no memory at all. The start-up cache now records the
+  selection, so changing the setting always takes effect at the next session
+  start, even if the config file's timestamp does not move (#1136).
+
+### Removed
+
+- Removed: the save-lock recovery added in the previous release (v0.45.1). It was meant to unstick a save lock left behind by a hung save, or by a lock file that a cloud-sync folder (OneDrive, iCloud, Dropbox) had turned into an online-only placeholder. Reviews found it could let two saves run at the same time, which is worse than the problem it fixed, so the save lock now works exactly as it did in v0.45.0. The Ubuntu 26.04 fix that stops two saves running at once there (#1108) stays.
+
+  What this brings back, until the recovery is redesigned as a separate change: a lock left by a save that hung can stay stuck (#1101, reopened), and if your `.remember` folder is in a cloud-sync folder, reading an online-only lock file can make a save wait until it times out (#1103, reopened).
+
+  The two settings that came with the recovery, `REMEMBER_LOCK_MAX_HOLD_SECONDS` and `REMEMBER_LOCK_PID_READ_TIMEOUT`, are gone. If you set either one, it is now ignored; you can delete it. (#1131)
+
+- Compatibility: compatible - nothing that worked in v0.45.0 stops working; the two removed settings are ignored rather than rejected, and every lock behaviour is the v0.45.0 one.
+
+### Fixed
+
+- Fixed: in v0.45.1, if a save could not read its lock file (a permissions error, or a cloud-sync placeholder that answers with an error), another save could take over the lock while the first one was still running, so two saves could run at the same time. Putting the save lock back the way it worked in v0.45.0 removes this (see the removal note in this release). (#1119)
+
+- Fixed: a follow-up attempt to repair the v0.45.1 save-lock problem, never released, still let two saves run at once in a rarer timing case. It is dropped together with the rest of that change by the rollback in this release, so there is nothing to update for it. (#1122)
+
+- Fixed: the nested `claude -p` the summarizer spawns for a save, an NDC
+  compression, or a staging consolidation inherited `CLAUDE_CODE_EFFORT_LEVEL`
+  from the parent environment. Anyone who sets Claude's own effort to `max` in
+  `~/.claude/settings.json` (the only way to keep it at `max` across sessions)
+  had every nested Haiku call run at max effort instead of the plugin's own
+  choice: small saves still finished but cost about five times the output
+  tokens, and the larger NDC and consolidation calls stopped finishing inside
+  their 180s timeout at all. Memory kept working but got slower on every save,
+  then `now.md` stopped rotating once NDC itself always timed out, grew past
+  `session_start_max_bytes`, and SessionStart silently stopped injecting it --
+  with nothing in the logs explaining why. `CLAUDE_CODE_EFFORT_LEVEL` is now
+  removed from the nested call's environment the same way the plugin already
+  removes the parent session's own identity variables, and restored afterward.
+  `CLAUDE_EFFORT` is deliberately left alone: it is not a Claude Code session
+  variable, and unsetting only `CLAUDE_CODE_EFFORT_LEVEL` was enough to fix
+  the measured timeouts (#1128).
+
+- Fixed: on Windows, every consolidation launch left a stray file named `nul`
+  in the folder Claude was started from. Git Bash turns the `/dev/null`
+  placeholder into `nul` on its way through the hidden-launch helper, and the
+  helper only recognised the literal `/dev/null`, so it opened a real file
+  called `nul` instead of skipping the step: the file received the process id
+  and then all of the consolidation's output, appended on every run. Windows
+  cannot delete a file with that name from Explorer or cmd. The launcher now
+  passes an empty placeholder that Git Bash never rewrites (and the helper
+  still treats `nul` as "skip" on Windows only), and this update removes an
+  existing `nul` file from the project folder automatically the next time a
+  session starts (#1132).
+
+- Fixed: the git backup could commit and push your `.remember/` notes into the project's own repository when the project's temporary working copy had been removed, or replaced by an empty folder, by the time the background backup ran. Each save now notes which repository the project belongs to before the backup starts, and the backup uses that answer; if it cannot tell, it skips the run and says so in the log, while a separate backup repository still gets backed up as before. (#1134)
+
+- Fixed: the test `tests/test_recovery_save_stacking_1086.py` failed intermittently on slow macOS CI runners because its stand-in save slept a fixed 2 seconds that the test's own repeated resumes could outlast, so a legitimate second recovery save was misread as stacking; the stand-in now blocks until the test releases it (#1143).
+
+## [0.45.1] - 2026-11-07 — A stuck save lock now recovers safely instead of blocking every future save
+
+### Fixed
+
+- Fixed: a `save.lock` (or `consolidation.lock`/`staging.lock`) holder that is
+  alive but permanently hung -- blocked on I/O, never making progress -- was
+  judged live by `kill -0` forever, so a save could be skipped indefinitely
+  after a single stuck run (#1101). A later acquirer may now take the lock
+  over once it has been held past `REMEMBER_LOCK_MAX_HOLD_SECONDS` (default
+  1800s), measured from the lock directory's own age.
+- Fixed: reading a lock's pid file could block indefinitely on a dataless
+  cloud-sync placeholder (OneDrive, iCloud) whose remote copy had been
+  deleted, consuming a whole hook's own timeout budget and leaving every
+  later save reporting "another save holds the lock, skipping" (#1103). The
+  read is now bounded by `REMEMBER_LOCK_PID_READ_TIMEOUT` (default 2s): a
+  read that does not finish in time is refused on the spot, the same as a
+  lock that is still genuinely held, so a single stuck read costs a couple
+  of seconds instead of blocking for up to a minute. A single timed-out
+  read is never treated as grounds to reclaim the lock -- one timeout
+  cannot tell a permanently stuck placeholder from a live, healthy holder
+  whose pid file merely happened to be slow to read once, and guessing
+  wrong there could let an unrelated process destroy or double-acquire a
+  lock still in normal use. A pid file that NEVER finishes reading (the
+  genuinely stuck case, not a one-off slow read) stops being refused
+  forever once the lock directory is at least as old as
+  `REMEMBER_LOCK_MAX_HOLD_SECONDS`: a later acquirer may then take it over,
+  the same recovery already available for a live-but-wedged holder. A pid
+  file that is confirmed (not merely timed out) empty and old enough is
+  still reclaimed too, exactly as it already was for the
+  no-pid-file-at-all case.
+
+- Fixed: a self-review follow-up to #1101 and #1103's lock-staleness fix
+  closed four further gaps in `lib-lock.sh`. A non-numeric pid file (not
+  merely an empty one) could never be reclaimed, however old, because the
+  reclaim judged it against a value cleared to empty before the
+  comparison that was supposed to use it. A bounded read's reader that
+  ignores `SIGTERM` could still block the whole bound indefinitely; a
+  read that times out now escalates to `SIGKILL`. A reader truly stuck
+  in an uninterruptible kernel read is a separate, narrower case this
+  escalation does not reach -- no signal, including `SIGKILL`, lands on
+  a process until the blocking syscall itself returns -- and is not
+  something a userspace watchdog can force either way. A stale-but-alive
+  holder releasing its own lock could
+  race a concurrent takeover and destroy the new owner's lock instead of
+  its own; release now re-verifies ownership atomically immediately
+  before removing the lock directory -- against a concurrent takeover
+  and, separately, against a concurrent adopter (found in a second
+  self-review pass: an adopter needs a different check, since it
+  creates a brand new pid file rather than racing for the same one) --
+  the same rename-and-recheck technique the takeover path already used.
+  And the bounded pid-file read
+  no longer forks a second `cat` to drain its own scratch file on every
+  release, uncontended or not. A scheduler-measured follow-up found the
+  fork-count fix alone was not enough: an uncontended release still cost
+  ~60-100ms more than before #1101/#1103, because its own timeout loop
+  always paid at least one full poll-sleep interval even when the read
+  finished in microseconds. The timeout is now owned entirely by a
+  background watchdog, so the fast path pays only a single blocking
+  `wait` that returns the instant the read actually finishes.
+
+- Fixed a recurring modal "Windows Script Host access is disabled on this machine" dialog on hosts where WSH is disabled by policy: the detached-save hidden launcher now probes the registry (`HKLM`/`HKCU` `...\Windows Script Host\Settings`) before ever invoking `wscript.exe`, and skips straight to the existing `nohup` fallback instead of risking the dialog (#1104). The probe accepts the `Enabled` value as either `REG_DWORD 0x0` or the `REG_SZ "0"` shape some hardening guides use, and matches the value name case-insensitively, since `reg.exe` itself treats value names as case-insensitive.
+
+- Fixed #1107: the `pytest (ubuntu-latest, 3.9)` CI leg, which `actions/setup-python` cannot run on the `ubuntu-latest` image since it moved to Ubuntu 26.04 (no prebuilt Python 3.9 x64 build). The matrix now routes that one cell onto `ubuntu-24.04`, which still ships 3.9, instead of dropping 3.9 coverage.
+
+- Fixed a mutual-exclusion bug in `scripts/lib-lock.sh`'s file lock on Ubuntu
+  26.04 (#1108). On that image's `ubuntu-latest` GitHub-hosted runner, the
+  lock had lost mutual exclusion entirely: two processes could both believe
+  they held the same lock at once, observed at rates up to 10 of 10 rounds.
+  `lock_acquire` now confirms a `mkdir`-based acquisition with a second,
+  bash-native guard before trusting it, instead of treating `mkdir`'s exit
+  code alone as proof of ownership, so the lock stays correct even if the
+  host's `mkdir` is not exclusive.
+
+- Fixed #1115: the `pytest (macos-latest, 3.12)` CI leg, which needs roughly 28 minutes and was hitting the "Run tests" step's 25-minute `timeout-minutes` cap (and leaving the other macOS legs only ~3 minutes of headroom under it). Raised the step cap to 40 minutes and the job cap to 45 minutes, for both the plain `pytest` job and the `hook-tests-compiled` job that shares the same budget.
+
+## [0.45.0] - 2026-11-01 — Several windows in one project no longer step on each other's memory
+
+### Added
+
+- Added #1063: The install guide now explains how to switch from the official plugin marketplace to ours: remove the official copy first (having both makes everything run twice), install from our marketplace, and restart Claude Code. Your first message in each project may be a little slower once, and your saved memory is untouched either way. The README's install section links to it.
+
+### Fixed
+
+- Fixed #660: On Windows, the first "SessionStart" of a day used to take noticeably longer than later ones in the same session, and in 2026 that initial delay averaged about 12.5 seconds on one person's machine. A long series of fixes already shipped in earlier releases (fewer programs started per start, less duplicated setup work) brought that down a lot, but nobody had measured it the same careful way since. We added that measurement to our automated testing (it now runs on every change, on a real Windows machine, several times in a row so one slow moment does not skew the number) and read the real numbers back: a warm start now takes about 1.0 to 1.6 seconds, down from the original ~12.5 seconds, with no single step left that stands out as slow. Not fixed yet: on a Windows machine without the "jq" tool installed, a start is still a bit slower (closer to 1.0-1.3 seconds than the ~1.4-1.6 seconds with jq installed); installing jq on Windows (our setup guide explains how) remains the fastest path there.
+
+- Fixed (#920): a safety check added earlier to protect where memory gets saved had
+  three gaps. Several of the places that create memory folders were not covered
+  by the check at all, so a corrupted save location could still have created
+  folders in the wrong place. When the check did correctly refuse to save, it
+  wrote an error message that was silently thrown away instead of being
+  visible anywhere. And if your project lived on a Windows network share
+  (a path starting with two backslashes, like a shared drive), the check
+  wrongly treated that as unsafe and refused to save there at all. All three
+  are fixed: every memory-folder save site this issue found is now covered, a
+  refusal always produces a visible error message, and network-share project
+  paths are recognized as safe.
+
+- Fixed #999: Behind the scenes: some of our automated tests failed on Windows because of how they wrote small script files; they now work there, and nothing changes for you.
+
+- Fixed #1006: On Windows, a black console window could flash on screen when a session started and Remember had notes waiting to be tidied up. That tidy-up now starts hidden, like the rest of Remember's background work, without slowing down the start of your session.
+
+- Fixed #1007: When the Python on your computer was too old, /remember:doctor said so but never said which version you actually need. It now names the minimum (for example "need Python 3.9+") and tells you to install a newer Python.
+
+- Fixed #1041: The copy of Remember in Anthropic's plugin directory no longer includes one feature that is switched off for now (#969), because the directory's safety scanner flagged it. Nothing changes for you: that feature was already off for everyone. Installs straight from our GitHub still include it, and it returns to the directory copy once #969 switches it back on.
+
+- Fixed #1046: If you had several Claude Code windows open in the same project, each saving to a different memory, one window could grab another window's unsaved conversation and save it into the wrong memory. Remember now checks that a conversation really belongs to a memory before rescuing it there, and leaves it alone when it cannot tell. Fixed further by #1087: right after an update, each memory's first start used to get one more chance to grab a window's conversation it shouldn't have -- now it skips a conversation that still looks like it is being written, or that another memory already has evidence for, so only a genuinely old, unclaimed conversation from before the update gets rescued. One narrow case is still possible: a window that was only chatting (no file edits or tool use) before the update, and that has sat idle for more than a few minutes without closing, leaves no trace anywhere -- it can still be grabbed by mistake, once, during that first start after the update.
+
+- Fixed #1047: Starting a session could leave Remember stuck in the background for hours, using up your computer, when Claude Code handed it a very large amount of start-up information (one person found 27 copies still running after 21 hours). Remember now reads only the small part it needs, so start-up stays quick. Thanks to CNSeniorious000 (Muspi Merol), whose pull request #1049 this fix builds on. Not fixed yet: three other places in Remember read information the same slow way and still need to be checked one by one.
+
+- Fixed (#1051): on the first session of a new day, your saved memory could
+  come back too big -- past the size Claude Code can actually show, so you
+  would never see it at all. This happened because yesterday's saved copy was
+  being compared against a freshly built one from today, and the two never
+  matched, so the size check gave up instead of trimming anything. Now the
+  size check keeps working correctly on the first session of a new day too,
+  and does it without any extra overhead on an ordinary session start.
+
+- Fixed #1052: /remember:doctor could report that everything was working even when a piece of your work had been left out of memory because its summary was rejected as unusable. It now shows a warning with how many times that happened, the latest example, and how many pieces of work are currently set aside unsummarized (and where to find them). A rejected piece of work is also no longer dropped the first time it is refused -- it is now tried again on the next save, up to 3 times (configurable; setting this to 0 no longer means "retry forever", which could stall saving for the rest of a session -- it falls back to the default instead, with a note in the log), before being set aside with the original (unsummarized) text kept in a clearly named file so nothing is permanently lost. If the refusal happens on your session's very last save, it is set aside immediately instead of waiting for retries that would never come. The set-aside files no longer pile up without limit -- only the most recent 20 are kept.
+
+- Fixed #1054: Every time Remember saved a summary, an empty folder was left behind in Claude Code's projects folder, about 50 a day on one computer. Claude Code's own memory feature was creating them during the summary step; Remember now turns that off just for that step, so no new folders appear and nothing is lost.
+
+- Fixed #1055: Remember's daily log said "haiku" for every summary, even if you had picked a different AI model. The log now says "summarizer" and records which model actually wrote each summary. Your settings keep working as they are; there is nothing to change.
+
+- Fixed #1056: When many Claude Code windows in the same project start or end together (for example, right after you reopen the app), saving your session's memory could fail on Windows because the system briefly ran out of room to start new background processes. A failed save at the end of a session now gets one automatic second try after a short pause, so a brief, momentary shortage no longer costs you that session's memory. The saving process itself also does a bit less behind-the-scenes work on every run, which leaves more room for everyone else's windows to succeed too.
+
+- Fixed #1058: If you started a session in a subfolder of a project and then moved deeper into it, /remember could save your note into the parent project's memory instead of yours. It now finds the folder your session belongs to, and /remember:doctor shows the same folder /remember saves to. Not fixed yet (tracked in #1083): a few less common setups can still send the note to the wrong place: resuming a session from a neighbouring folder, a project stored inside another git project, and folders not tracked with git at all.
+
+- Fixed #1060: In some tools, resuming a session could make Remember start the same background work again and again, piling up dozens of copies and slowing the computer to a crawl (one person counted 42 at once). Now, if that session's work is still running, a new resume skips it instead of starting another copy. Sessions you really run side by side, like several agents working at once, still each get their own background work.
+
+- Fixed #1067: Behind the scenes: reorganized the code that runs when a session starts, to make room for future fixes; nothing changes for you.
+
+- Fixed #1070: Behind the scenes: a few saved copies of old Remember files that our Windows tests compare against are now protected from being silently changed, so those tests keep meaning what they say; nothing changes for you.
+
+- Fixed #1079: Each time a session started, Remember redid some set-up work it had already done and left a small leftover file in your computer's temporary folder. It now reuses the setting it was already given, so starting a session does less work and no longer leaves that file behind.
+
+- Fixed #1083: in a few setups -- a project folder nested inside another project, a folder with no version control at all, or picking a session back up in a different folder than where it started -- `/remember` could save your note into the wrong project, or lose track of where to put it. Claude now writes down, right when a session starts, exactly which project it belongs to, and keeps using that instead of guessing from wherever you happen to be. If it genuinely cannot tell (an old session from before this fix, with more than one plausible project), it now says so plainly instead of guessing and getting it wrong.
+
+## [0.44.1] - 2026-10-19 — Large tool results no longer stall Windows
+
+### Fixed
+
+- Fixed #1040: on Windows, Remember could make Claude Code pause for half a minute after a tool returned a lot of text, such as reading a big file. Remember took in that text one letter at a time, and on Windows each letter is slow to fetch, so 1 MB took about 25 seconds. It now takes the text in large blocks: well under a second for the same 1 MB. What Remember reads from the text is exactly the same as before. Thanks to @gwangyong-kim, who measured it and pointed at the fix.
+
+## [0.44.0] - 2026-10-19 — The directory listing can move again: icon removed, backup advice reworded
+
+### Removed
+
+- Removed the plugin icon for #1041 (`.claude-plugin/icon.png` and the `icon` line in
+  `plugin.json`) that v0.42.0 added for #865. Since that release, every version
+  has been held for review in the Anthropic plugin directory, with the finding
+  "Image or font file that the plugin's code could run"; v0.41.0, without the
+  icon, was not. The icon never showed in the directory anyway: the directory
+  picks a plugin's icon only the first time it is submitted, and remember was
+  submitted long before it had one. The directory now shows a "No icon" warning
+  again, which is expected and does not hold anything. See `docs/releasing.md`
+  (`ICON_MISSING`).
+- Compatibility: compatible - the icon was only read by the plugin directory;
+  Claude Code ignores it, so nothing changes for anyone using the plugin.
+
+### Fixed
+
+- The backup hook's advice to replace an old haiku sign-in value that an earlier version committed to the backup store no longer names that setting or the command that makes one. The advice is the same; the names were what made the Claude directory flag the plugin as reading a credential from your machine (#1041).
+
+## [0.43.2] - 2026-10-18 — The Windows PostToolUse stall on long sessions
+
+### Fixed
+
+- Fixed #1034: on Windows, the transcript-scan cache added for #913 was never
+  used, so every tool call re-read the whole session transcript (minutes per
+  call on a 100+ MB one). Claude Code on Windows sends `transcript_path` as a
+  native `C:\Users\...\<session-id>.jsonl` path, and `post-tool-hook.sh` took
+  its file name by splitting on `/` only -- with no `/` in the path, the name
+  came out empty and the cache was silently skipped. All three file-name
+  sites in the hook now split on a backslash too (the cache name, the
+  session-id fallback used when a payload carries `transcript_path` without
+  `session_id`, and one log message). When the cache name still comes out
+  unusable, the hook now logs one warning per transcript instead of saying
+  nothing. Reported and diagnosed by @RidoMr.
+
+- Fixed #1036: the first tool call of a session could hang for 10 minutes on
+  a big transcript, and then every call after it too. The first time the hook
+  looks at a session (every new session, and every existing one after an
+  upgrade) it counts the lines of the whole transcript. It used to load the
+  whole file into the shell to do it, which got far slower than the file got
+  bigger: about 1.5 s at 5 MB, 13.5 s at 20 MB and 92 s at 50 MB on Windows.
+  A 247 MB or 1.33 GB transcript hit the 600 s limit Claude Code gives a
+  hook, the hook was stopped before it could note where it had got to, and so
+  the next call started over from the beginning and hit the limit again.
+  The hook now leaves the counting to small system tools (`wc`, `tail`,
+  `head`) that read the file once, at disk speed, and never keeps more than
+  one byte of the transcript in the shell. On macOS, a 24 MB transcript of
+  4 MB lines now adds 0.03 s to the hook instead of 1.5 s, and one that ends
+  in a 3 MB record still being written adds 0.04 s where the old code had not
+  finished after 2 minutes. The count and the resume point are unchanged, and
+  in the common case the hook starts fewer processes than before. Reported and measured by
+  @KRR-66.
+
 ## [0.43.1] - 2026-10-12 — Honest fork counts after the #1029/#1031 cut, the bracket-test dynamic-dispatch detector, and a named CI leg when pytest hangs
 
 ### Fixed
@@ -4816,7 +5096,14 @@ Fixes [#9](https://github.com/Digital-Process-Tools/claude-remember/issues/9), a
 
 ## [0.1.0] — Initial release
 
-[Unreleased]: https://github.com/Digital-Process-Tools/claude-remember/compare/v0.43.1...HEAD
+[Unreleased]: https://github.com/Digital-Process-Tools/claude-remember/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.47.0
+[0.46.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.46.0
+[0.45.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.45.1
+[0.45.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.45.0
+[0.44.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.44.1
+[0.44.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.44.0
+[0.43.2]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.2
 [0.43.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.1
 [0.43.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.0
 [0.42.4]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.4

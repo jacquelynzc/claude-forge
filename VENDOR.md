@@ -8,11 +8,11 @@ rather than re-cloned, so the bytes here are the bytes that were in use.
 |---|---|---|---|
 | ui-craft | https://github.com/educlopez/ui-craft.git | commit 37f48d9 (imported as "1.0.0"); skills, commands and agents updated to v1.0.21 on 2026-12-08; fork plugin version 1.1.0 | ~/.claude/plugins/cache/ui-craft/ui-craft/1.0.0/, then a 3-way merge |
 | caveman | https://github.com/JuliusBrussee/caveman | commit 0d95a81d35a9 | ~/.claude/plugins/cache/caveman/caveman/0d95a81d35a9/ |
-| superpowers | https://github.com/obra/superpowers.git | 6.1.1 | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/ |
+| superpowers | https://github.com/obra/superpowers.git | 7.0.2 (tag v7.0.2) | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/, replaced with v7.0.2 on 2026-12-08 |
 | humanizer | https://github.com/blader/humanizer.git | 2.8.2 | ~/.claude/plugins/cache/humanizer/humanizer/2.8.2/ |
 | computer-commander | https://github.com/wonderwhy-er/DesktopCommanderMCP.git | v0.3.5 (tag) | re-cloned from upstream 2026-09-22, updated to v0.2.52 on 2026-10-05, to v0.3.1 on 2026-10-24, to v0.3.5 on 2026-12-08 |
-| memory (remember) | https://github.com/Digital-Process-Tools/claude-remember.git | v0.43.1 (tag) | re-cloned from upstream 2026-10-15 |
-| unity-dev (unity) | https://github.com/Unity-Technologies/unity-agent-plugin | 0.1.8-beta, commit 759ad5fe88dd | re-cloned from upstream 2026-11-01 |
+| memory (remember) | https://github.com/Digital-Process-Tools/claude-remember.git | v0.47.0 (tag) | re-cloned from upstream 2026-10-15, updated to v0.47.0 on 2026-12-08 |
+| unity-dev (unity) | https://github.com/Unity-Technologies/unity-agent-plugin | 0.1.10-beta, commit fa46de8591a2 | re-cloned from upstream 2026-11-01, synced to fa46de8 on 2026-12-08 |
 | game-trends (game-trend-skills) | https://github.com/malicaki/game-trend-skills | 0.1.0, commit b073dc7bae3c | re-cloned from upstream 2026-11-01 |
 | common-ground | https://github.com/Jeffallan/claude-skills (inspiration only) | 1.0.0 | original adaptation, added 2026-09-27 |
 
@@ -585,6 +585,68 @@ Build output and `node_modules` force-added (`git add -f`, 1438 new files).
 Housekeeping in the same change: root `.gitignore` expanded and `.DS_Store`
 untracked.
 
+### unity-dev sync to fa46de8591a2, 2026-12-08
+
+Applied locally with `scripts/update-game-plugins.sh --apply unity-dev`
+(0.1.8-beta to 0.1.10-beta, 26 upstream commits), marketplace 1.19.0 to 1.19.1.
+
+Upstream restructured. The 35 separate skills are now one skill, `using-unity`,
+an index; every former skill lives under
+`skills/using-unity/references/<name>/` and is reached through the index.
+`unity-dev:2d-pixel-perfect` and the other per-skill names no longer exist.
+Taken as shipped rather than patched, so the weekly sync keeps working.
+
+Also new upstream: `hooks/hooks.json`, a SessionStart hook that only `echo`es a
+line of context telling the model to load `using-unity` first for Unity work;
+26 shell scripts under `create-xr/scripts/` that drive the local `unity` CLI;
+and a root `plugin.json` (agent-plugins schema). No network calls, `curl | sh`,
+`npx` or install commands in the shipped skills, scripts or hook. License
+(Unity Companion License) unchanged.
+
+Local change: `rename_plugin` in `scripts/update-game-plugins.sh` now renames the
+root `plugin.json` as well as `.claude-plugin/plugin.json`, so no manifest says
+`unity`. The `.codex-plugin` and `.antigravity-plugin` manifests keep upstream's
+name, as before.
+
+Sync workflow: it never opened a PR. Each Monday it pushed
+`chore/sync-game-plugins-YYYYMMDD` and `gh pr create` failed with "GitHub
+Actions is not permitted to create or approve pull requests"; the step's
+`|| echo` hid it and the job stayed green. Fixed 2026-12-08 by enabling that
+repo setting. Five stale branches (20261109 to 20261208) were left unmerged;
+they are behind `main`.
+
+## superpowers 7.0.2
+
+Updated 2026-12-08 from 6.1.1 (marketplace 1.19.1 to 1.20.0). The fork's tree was
+6.1.1 minus the 41 files pruned in e046f861, with no local edits, so this was a
+straight replace with the same prunes re-applied: `docs/`, `RELEASE-NOTES.md`,
+`scripts/{bump-version,lint-shell,package-codex-plugin,sync-to-codex-plugin}.sh`,
+`assets/{app-icon.png,superpowers-small.svg}`.
+
+Also left out, new upstream: `.antigravity-plugin/`, `.devin-plugin/`,
+`.muse-plugin/`, `.hermes-plugin/` (another harness, Python), `assets/antigravity-logo.png`,
+`scripts/render-antigravity-logo.sh`, `tests/devin/`, and the whole
+`skills/diagnosing-superpowers/` skill with `tests/diagnosing-superpowers/`.
+That skill reads session transcripts from disk and can file a GitHub issue with
+`gh` or build an export bundle. Both need your approval, but it is a route for
+transcripts to leave the machine, and the fork has no use for it. Reinstate it
+only deliberately.
+
+Hooks: `hooks/hooks.json`, `hooks/session-start` and `hooks/run-hook.cmd` changed.
+Reviewed: robustness only. The hook no longer depends on `PATH` (builtins
+instead of `dirname` and `cat`), `hooks.json` gained `"shell": "bash"` and a
+`powershell` command for Windows, and `session-start` ignores `EPIPE`.
+It still only reads `skills/using-superpowers/SKILL.md` and prints it as
+session context. No network calls, no `npx`, no MCP server.
+
+Behaviour change to expect: 7.0.0 rebuilt `brainstorming`, and later releases
+retuned it and `writing-plans`. `CLAUDE.md` was dropped upstream and `AGENTS.md`
+changed type. New executable helpers: `skills/executing-plans/scripts/task-start`,
+`task-done` and `skills/subagent-driven-development/scripts/sdd-repo` (no
+network). The brainstorming skill still ships a local HTTP/WebSocket helper
+(`skills/brainstorming/scripts/server.cjs`), bound to 127.0.0.1 by default (`BRAINSTORM_HOST`
+overrides it) with an origin check; it already existed in 6.1.1.
+
 ## common-ground
 
 Added 2026-09-27. Not a verbatim copy: an original standalone adaptation of the
@@ -622,3 +684,28 @@ repo's worktree `.claude/worktrees/common-ground-implementation-0908ee`: it
 resolves to `/Users/rude/dev/claude-forge/.remember`. Upstream dropped the
 context-block path on purpose (a forged block could aim the write at any file),
 so putting the old instruction back would undo that fix.
+
+### Updated to v0.47.0
+
+Updated 2026-12-08 from v0.43.1 (marketplace 1.20.0 to 1.21.0). 49 upstream commits,
+141 files in the fork's tree changed.
+
+The rename was reproduced and checked before use: applying it to a pristine
+v0.43.1 gives a tree identical to the fork's (0 differences). The rule is:
+rewrite `remember:doctor` and `remember:remember` to `memory:*` in every text
+file except `CHANGELOG.md`, `changelog.d/` and `tests/fixtures/`, and set
+`"name": "memory"` in `.claude-plugin/plugin.json`. Applied the same way to
+v0.47.0. Left as upstream wrote them: `remember:proj-slug` (a path fragment in
+a test) and `remember:source-command-doctor` (a recorded fixture).
+
+Hooks unchanged in shape: SessionStart, UserPromptSubmit, PostToolUse,
+SessionEnd, each running a script from `scripts/`. Reviewed the diff for new
+network calls, `curl | sh`, `npx` and install steps: none. The new
+`scripts/consolidation-launch.sh` and `capture-gap-check.sh` start local
+background jobs. Upstream also added a check that refuses an unsafe
+`REMEMBER_DIR` before any `mkdir` (#920).
+
+Worktree routing still holds with no local patch: `scripts/lib-memory-dir.sh`
+resolves through `--git-common-dir`, `scripts/write-handoff.sh` uses it.
+
+Not reviewed line by line: the other changed scripts, `pipeline/` and tests.

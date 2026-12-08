@@ -34,7 +34,10 @@ rename_plugin() {
   # nested marketplaces too, so leaving it lists the plugin a second time
   # under its upstream name and disables one copy.
   rm -f "$dir/.claude-plugin/marketplace.json"
-  for f in "$dir"/.claude-plugin/plugin.json; do
+  # Upstream also ships a root plugin.json (agent-plugins schema) carrying the
+  # same upstream name; rename it too so no manifest still says the old name.
+  for f in "$dir"/.claude-plugin/plugin.json "$dir"/plugin.json; do
+    [ -f "$f" ] || continue
     node -e '
       const fs = require("fs"); const [f, name] = process.argv.slice(1);
       const j = JSON.parse(fs.readFileSync(f, "utf8"));

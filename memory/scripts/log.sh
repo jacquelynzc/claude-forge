@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ============================================================================
 # log.sh — Shared logging and utility functions for memory pipeline scripts
 # ============================================================================
@@ -65,9 +65,22 @@ REMEMBER_LOG_DIR="${REMEMBER_DIR}/logs"
 # drive-letter test as lib-memory-dir.sh's own absolute check. A function,
 # not an inline `[[ ]]` at this top-level scope, so `local LC_ALL=C` can
 # scope the bracket range byte-wise (#695) without exporting it past here.
+#
+# #920 scheduler review round 2, item 5: this function is never CALLED
+# anywhere in this file any more -- the `if` just below reads the exported
+# REMEMBER_DIR_UNSAFE flag directly instead of recomputing it (the #920
+# self-review comment above that `if` explains why). It is NOT dead code to
+# delete on sight: tests/test_remember_dir_guard_920_sync.py extracts and
+# RUNS this exact function as the "log" arm of its three-way consistency
+# check across lib-memory-dir.sh/post-tool-hook.sh/log.sh's own copies of
+# this predicate -- deleting it would silently drop that check's ability to
+# catch THIS copy drifting from the other two, rather than make the drift
+# unreachable. Keep this predicate's logic in sync with the other two
+# copies; if it is ever genuinely retired, retire it there first.
 _remember_log_dir_unsafe() {
     local LC_ALL=C
-    { [[ "$REMEMBER_DIR" != /* ]] && [[ "$REMEMBER_DIR" != [A-Za-z]:[/\\]* ]]; } \
+    { [[ "$REMEMBER_DIR" != /* ]] && [[ "$REMEMBER_DIR" != [A-Za-z]:[/\\]* ]] \
+        && [[ "$REMEMBER_DIR" != [\\][\\][^\\]* ]]; } \
         || [[ "$REMEMBER_DIR" == *$'\n'* || "$REMEMBER_DIR" == *$'\r'* ]]
 }
 # Refused, NOT returned from: every hook calls log/dispatch/report_error right
@@ -76,8 +89,15 @@ _remember_log_dir_unsafe() {
 # mkdir is skipped, log()'s file write goes to /dev/null, and dispatch() skips
 # its own tmp/ mkdir -- the rest of the library is defined as usual.
 _REMEMBER_LOG_SINK=""
-if _remember_log_dir_unsafe; then
-    echo "FATAL: unsafe REMEMBER_DIR ($REMEMBER_DIR) -- refusing to mkdir" >&2
+# #920 self-review: this used to re-run _remember_log_dir_unsafe and echo its
+# own, separate FATAL line here -- byte-identical in substance to the one
+# lib-memory-dir.sh now echoes ONCE, at the point REMEMBER_DIR is actually
+# resolved (sourced just above, unconditionally, so REMEMBER_DIR_UNSAFE is
+# always set before this runs). Every hook that sources bootstrap-dirs.sh
+# (-> lib-memory-dir.sh) and then log.sh was printing BOTH lines back to
+# back, on every tool call, for as long as REMEMBER_DIR stayed unsafe. Read
+# the flag instead of recomputing the predicate and re-announcing it.
+if [ "${REMEMBER_DIR_UNSAFE:-0}" = 1 ]; then
     _REMEMBER_LOG_SINK=/dev/null
 # `[ -d ]` first (#230): bootstrap-dirs.sh has almost always just created this,
 # and re-asking `mkdir` costs a process per hook invocation to learn nothing. The
@@ -166,7 +186,7 @@ _remember_cfg_table_get_into() {
 # `.haiku.*` is deliberately NOT flattened. Reading every key up front means
 # reading the OAuth token up front, and it would then sit in a shell variable
 # in every process that sources log.sh — including one that runs other people's
-# scripts via dispatch(). Nothing needs it there: pipeline/haiku.py reads the
+# scripts via dispatch(). Nothing needs it there: pipeline/summarizer.py reads the
 # token from the merged file in Python, and no config() caller asks for it.
 # This rule and the `select(.[0] != "haiku")` in the flattener are one decision
 # in two places — change both or neither.
@@ -174,7 +194,8 @@ _config_is_private_path() {
     [ "$1" = .haiku ] || [ "${1#.haiku.}" != "$1" ]
 }
 
-# Flatten every scalar to `dotted.key<TAB>value`, or decline to.
+# Flatten every scalar -- and every array of plain names, as one space-joined
+# value wrapped in brackets (#1136) -- to `dotted.key<TAB>value`, or decline to.
 #
 # It REFUSES rather than guesses, in three cases, because each one is a way for
 # a flattened table to answer a question wrongly and silently:
@@ -195,8 +216,11 @@ _config_is_private_path() {
 # emitted line can begin with `#`: keys are [A-Za-z0-9_.] by the time they are
 # printed.
 #
-# Paths through arrays are skipped, not refused: config() only accepts dotted
-# keys, so it could never name one.
+# Paths INTO arrays are skipped, not refused: config() only accepts dotted
+# keys, so it could never name one. An array itself is carried only when it is
+# an array of single plain names (one bracketed row, "[a b]", "[]" when empty;
+# "#invalid" for any other array), and it never causes a refusal: one whose key
+# is outside the alphabet or collides with another key is simply not carried.
 #
 # NOT `paths(scalars)`. jq's `paths(f)` keeps a path when f's OUTPUT is truthy,
 # so `paths(scalars)` silently drops every `false` in the file — the #159 bug
@@ -303,31 +327,34 @@ _remember_cfg_flatten_cache_path() {
     # collision only ever costs a rejected/regenerated cache, never a wrong
     # one, because the value is never trusted from the filename alone.
     [ "${#_slug}" -gt 120 ] && _slug="${_slug: -120}"
-    # `-v2-`: #864 changed the on-disk FORMAT (see the comment above
-    # _remember_cfg_flatten_q_encode below), so a cache an older build
-    # already wrote under the OLD name must never be opened as if it were
-    # one of these -- it is simply a different file, at a different path,
-    # that this build never looks at; no version line or migration logic
-    # needed inside the file itself.
-    printf '%s' "${TMPDIR:-/tmp}/remember-config-cache-v2-${_slug}"
+    # The version segment names the on-disk FORMAT and the ROW SET: `-v2-`
+    # (#864) changed the encoding (see the comment above
+    # _remember_cfg_flatten_q_encode below); `-v3-` (#1136) is the first to
+    # carry array and object-marker rows. A cache an older build wrote under an
+    # older name must never be opened as if it were one of these -- it is
+    # simply a different file, at a different path, that this build never
+    # looks at (and never deletes: builds of different ages sharing one TMPDIR
+    # each keep their own file); no version line or migration logic needed
+    # inside the file itself.
+    printf '%s' "${TMPDIR:-/tmp}/remember-config-cache-v3-${_slug}"
 }
 
 # #888: the OLD (pre-#864) cache name -- the real path above, minus the
-# literal `-v2-` segment. Nothing ever opens this path; it exists only so
+# literal `-v3-` segment. Nothing ever opens this path; it exists only so
 # _remember_cfg_flatten_cache_publish below can best-effort remove the
 # orphan an install upgrading from <=0.38.0 left behind.
 _remember_cfg_flatten_cache_path_v1() {
-    local _v2 _dir _base
-    _v2=$(_remember_cfg_flatten_cache_path) || return 1
-    # #972: anchor the substitution to the filename's own -v2- segment, not
-    # the first occurrence anywhere in the full path -- a bare `${_v2/-v2-/-}`
+    local _live _dir _base
+    _live=$(_remember_cfg_flatten_cache_path) || return 1
+    # #972: anchor the substitution to the filename's own -v3- segment, not
+    # the first occurrence anywhere in the full path -- a bare substitution
     # over the WHOLE path matches inside ${TMPDIR:-/tmp} itself when that
-    # path happens to contain the literal substring -v2- (e.g.
-    # TMPDIR=/mnt/build-v2-staging/tmp), producing a v1 path that does not
+    # path happens to contain the literal substring -v3- (e.g.
+    # TMPDIR=/mnt/build-v3-staging/tmp), producing a v1 path that does not
     # name the real pre-#864 orphan at all.
-    _dir="${_v2%/*}"
-    _base="${_v2##*/}"
-    printf '%s' "${_dir}/${_base/-v2-/-}"
+    _dir="${_live%/*}"
+    _base="${_live##*/}"
+    printf '%s' "${_dir}/${_base/-v3-/-}"
 }
 
 _remember_cfg_flatten_cache_sources() {
@@ -630,15 +657,16 @@ _remember_cfg_flatten_cache_publish() {
     # to skip a second subshell) left behind by an install that upgraded
     # across #864 before this fix existed. Harmless either way -- never
     # required for correctness, same as every other failure path above.
-    # #972: anchor to the basename's own -v2- segment, not the first
+    # #972: anchor to the basename's own -v3- segment, not the first
     # occurrence anywhere in the full path -- see the matching comment in
     # _remember_cfg_flatten_cache_path_v1 above for why a bare substring
     # substitution over $_f is wrong when ${TMPDIR:-/tmp} itself contains
-    # the literal substring -v2-.
+    # the literal substring -v3-. Only the version-less name is ever removed:
+    # an older build's -v2- file belongs to that build and stays (#1136).
     local _f_dir="${_f%/*}"
     local _f_base="${_f##*/}"
-    local _f_v1="${_f_dir}/${_f_base/-v2-/-}"
-    [ -f "$_f_v1" ] && rm -f "$_f_v1" 2>/dev/null
+    local _f_v1="${_f_dir}/${_f_base/-v3-/-}"
+    [ "$_f_v1" != "$_f" ] && [ -f "$_f_v1" ] && rm -f "$_f_v1" 2>/dev/null
     return 0
 }
 
@@ -978,7 +1006,7 @@ export REMEMBER_DELTA_THRESHOLD
 # Model + reject-gate knobs. config.json is the source of truth; an explicit
 # shell env var still wins (override) via ${VAR:=...}, then config, then the
 # built-in default. Exported here (log.sh is sourced by every script) so both
-# the summarize and consolidate model calls in pipeline/haiku.py see them.
+# the summarize and consolidate model calls in pipeline/summarizer.py see them.
 # `${VAR:=...}` triggers on unset OR empty -- preserved here by checking
 # the same condition directly, rather than `${VAR:=$(config_into ...)}`
 # (config_into has no stdout to substitute; it writes to a NAMED variable,
@@ -1181,7 +1209,18 @@ log() {
     # flatten again, as it did before #621 (the pre-#621 shape, restored
     # verbatim).
     message="${timestamp} [${component}] $(printf '%s' "$message" | LC_ALL=C tr '[:cntrl:]' ' ')"
-    echo "$message" >> "$MEMORY_LOG_FILE" 2>/dev/null || echo "$message" >&2
+    # #920 gap 2: once the sink is active (MEMORY_LOG_FILE == _REMEMBER_LOG_SINK,
+    # i.e. /dev/null, because REMEMBER_DIR itself was judged unsafe), an append
+    # to /dev/null always SUCCEEDS -- so the `|| echo ... >&2` fallback below
+    # never ran and a message logged while refusing simply vanished. Checked
+    # explicitly rather than relied on the append failing: go straight to
+    # stderr whenever the sink is the active target, instead of attempting
+    # (and "succeeding" at) a write nobody can ever read back.
+    if [ -n "$_REMEMBER_LOG_SINK" ] && [ "$MEMORY_LOG_FILE" = "$_REMEMBER_LOG_SINK" ]; then
+        echo "$message" >&2
+    else
+        echo "$message" >> "$MEMORY_LOG_FILE" 2>/dev/null || echo "$message" >&2
+    fi
 }
 
 # Log token usage for a Haiku API call.
@@ -1843,8 +1882,12 @@ dispatch() {
             _dispatch_report_failure "$event" "${hook##*/}" "$_rc" "$_said"
         fi
     done
-    [ -z "$_err_file" ] || rm -f "$_err_file" "$_out_file" 2>/dev/null
-    [ -z "$_to_file" ] || rm -f "$_to_file" 2>/dev/null
+    # #1147: one `rm -f` for all three scratch files rather than two calls.
+    # An empty name is simply not passed, as the two guards above did.
+    local _rm_args=()
+    [ -z "$_err_file" ] || _rm_args+=("$_err_file" "$_out_file")
+    [ -z "$_to_file" ] || _rm_args+=("$_to_file")
+    [ "${#_rm_args[@]}" -eq 0 ] || rm -f "${_rm_args[@]}" 2>/dev/null
     return 0
 }
 

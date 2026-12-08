@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ============================================================================
 # user-prompt-hook.sh — UserPromptSubmit hook for the Remember plugin
 # ============================================================================
@@ -117,7 +117,7 @@ unset REMEMBER_TRANSCRIPT_PATH
 # live, that neither CODEX_SESSION_ID nor CODEX_THREAD_ID reaches a process
 # Codex spawns as a HOOK (this script is one, registered in
 # hooks/hooks.codex.json) -- only a Codex TOOL-SHELL command sees them
-# (see pipeline/haiku.py's own note, and tests/test_codex_signature_463.py's
+# (see pipeline/summarizer.py's own note, and tests/test_codex_signature_463.py's
 # docstring). tests/fixtures/codex-env-463.txt, the fixture that pair is
 # pinned against, was itself captured from a tool-shell `codex exec … "run:
 # env | …"`, not from inside a hook -- so gating THIS script on those two
@@ -196,14 +196,10 @@ source "$_HOOK_DIR/lib-env-cache.sh"
 # other stdin-reading hook in this repo already carries: a blocking read
 # here is not a slow prompt, it is a lost one (see the COST section above).
 # bash 3.2 has no sub-second -t, hence 1.
-_HOOK_STDIN=""
-if [ ! -t 0 ]; then
-    _line=""
-    while IFS= read -r -t 1 _line || [ -n "$_line" ]; do
-        _HOOK_STDIN="$_HOOK_STDIN$_line"
-        _line=""
-    done
-fi
+# The read itself lives in lib-stdin.sh (#1040): chunked with read -N where
+# bash has it, because a byte-at-a-time read cost 25 s per MB on Windows.
+source "$_HOOK_DIR/lib-stdin.sh"
+_remember_read_stdin_into _HOOK_STDIN
 # The same deliberately narrow extractor the SessionStart hook uses: the
 # key must be followed by nothing but whitespace and a colon before the
 # value's opening quote, so a `cwd` appearing inside some other field is

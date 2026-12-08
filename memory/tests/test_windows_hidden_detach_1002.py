@@ -145,6 +145,9 @@ def _controlled_env(path=None, **overrides) -> dict:
     rest of the real PATH (see their own comments for why that is a
     separate mechanism from this dict's PATH value)."""
     env = dict(os.environ)
+    # #1149: these tests pin the VBScript route; a real powershell.exe on a
+    # Windows leg must not turn their expected rc=1 into a PowerShell launch.
+    env["REMEMBER_DETACH_LAUNCHER"] = "vbs"
     if path is not None:
         env["PATH"] = path
     env.update(overrides)
@@ -341,6 +344,187 @@ def test_detach_windows_invokes_hidden_launcher_with_expected_args(tmp_path):
 
 
 @_NO_BASH
+def test_detach_windows_wsh_disabled_skips_hidden_launcher_without_invoking_it(tmp_path):
+    """#1104: when Windows Script Host itself is disabled by policy,
+    wscript.exe does not fail silently -- it raises a MODAL dialog that
+    stays on screen until clicked or this file's own watchdog kills it.
+    A reg.exe stub reporting Enabled=0x0 (the registry shape #1104's own
+    reporter observed under HKLM policy) must make
+    _remember_detach_windows skip the hidden route WITHOUT ever invoking
+    wscript.exe -- the whole point is to never risk the dialog, not just
+    to recover quickly after it appears."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    # reg.exe is a native Windows tool: its real output is CRLF, and
+    # lib-detach.sh's own probe explicitly strips the trailing \\r before
+    # awk looks for the value line (#1104 audit finding: a stub emitting
+    # bare \\n would never exercise that `tr -d '\\r'` stage at all, so a
+    # later regression there would stay green here). printf, not echo --
+    # echo's own \\r handling is not portable across shells.
+    _stub(bindir / "reg.exe", 'printf "    Enabled    REG_DWORD    0x0\\r\\n"')
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"',
+        env,
+    )
+    assert "RC=1" in r.stdout, r.stdout + r.stderr
+    assert not captured.exists(), (
+        "wscript.exe was invoked despite WSH being reported disabled -- "
+        "the modal dialog this check exists to avoid would have fired"
+    )
+    cache_file = tmp_path / "remember-detach-windows-cache"
+    assert cache_file.exists(), "a WSH-disabled skip must still publish the verdict cache"
+    assert "VERDICT=unusable" in cache_file.read_text(encoding="utf-8")
+
+
+@_NO_BASH
+def test_detach_windows_wsh_enabled_still_uses_hidden_launcher(tmp_path):
+    """Positive control for the test above: a reg.exe stub reporting
+    Enabled=0x1 (WSH NOT disabled) must NOT be treated as a reason to
+    skip the hidden route -- otherwise the test above would also pass on
+    a harness that always skips, regardless of what reg.exe actually
+    reports."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    _stub(bindir / "reg.exe", 'echo "    Enabled    REG_DWORD    0x1"')
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"; sleep 0.2',
+        env,
+    )
+    assert "RC=0" in r.stdout, r.stdout + r.stderr
+    assert captured.exists(), "the hidden route never ran despite WSH being reported enabled"
+
+
+@_NO_BASH
+def test_detach_windows_wsh_disabled_via_reg_sz_zero(tmp_path):
+    """#1104 review finding (MEDIUM): a hardening guide commonly creates
+    this value as REG_SZ "0" rather than REG_DWORD 0x0 -- and WSH itself
+    honours that shape, not just the hex-formatted DWORD. The probe's own
+    string match must accept it too."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    _stub(bindir / "reg.exe", 'printf "    Enabled    REG_SZ    0\\r\\n"')
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"',
+        env,
+    )
+    assert "RC=1" in r.stdout, r.stdout + r.stderr
+    assert not captured.exists(), (
+        "wscript.exe was invoked despite a REG_SZ Enabled=0 reporting WSH disabled"
+    )
+
+
+@_NO_BASH
+def test_detach_windows_wsh_disabled_value_name_case_insensitive(tmp_path):
+    """#1104 review finding (MEDIUM): reg.exe value names are
+    case-insensitive -- an admin who created the value as lowercase
+    `enabled` rather than the canonical `Enabled` must still be detected
+    as disabling WSH."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    _stub(bindir / "reg.exe", 'printf "    enabled    REG_DWORD    0x0\\r\\n"')
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"',
+        env,
+    )
+    assert "RC=1" in r.stdout, r.stdout + r.stderr
+    assert not captured.exists(), (
+        "wscript.exe was invoked despite a lowercase 'enabled' value name reporting WSH disabled"
+    )
+
+
+@_NO_BASH
+def test_detach_windows_hklm_disabled_hkcu_enabled_still_skips_conservatively(tmp_path):
+    """#1104 review round 2 (LOW, reasoned not observed): several
+    independent, long-standing, non-Microsoft hardening sources describe
+    an `IgnoreUserSettings` HKLM value that, when absent, lets a per-user
+    HKCU Enabled=1 actually override a machine-wide HKLM Enabled=0 and WSH
+    still runs for that user -- but no Microsoft-authored documentation
+    confirms that precedence rule (see lib-detach.sh's own comment at
+    _remember_detach_windows_wsh_disabled). Rather than implement an
+    unconfirmed precedence rule, this function deliberately stays
+    conservative: HKLM is queried first and, if IT alone reports
+    Enabled=0, the loop returns disabled immediately and never even
+    queries HKCU -- so a host with this exact conflicting shape still
+    gets the hidden route skipped, even in the one case where WSH itself
+    might actually still work for that user. This test pins that
+    documented choice as real, observed behavior, not merely a comment
+    that could silently drift from the code."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    _stub(bindir / "reg.exe", (
+        'case "$2" in\n'
+        '    *HKLM*) printf "    Enabled    REG_DWORD    0x0\\r\\n" ;;\n'
+        '    *HKCU*) printf "    Enabled    REG_DWORD    0x1\\r\\n" ;;\n'
+        'esac'
+    ))
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"',
+        env,
+    )
+    assert "RC=1" in r.stdout, r.stdout + r.stderr
+    assert not captured.exists(), (
+        "wscript.exe was invoked despite HKLM reporting WSH disabled -- "
+        "the conservative any-hive-disabled choice must win over a "
+        "conflicting HKCU Enabled=1, per this file's own documented, "
+        "unconfirmed-precedence reasoning"
+    )
+
+
+@_NO_BASH
+def test_detach_windows_reg_exe_missing_is_unaffected(tmp_path):
+    """reg.exe absent entirely (a minimal Git Bash install, or any
+    non-Windows CI host) must be treated as "can't tell", never as a new
+    reason to skip the hidden route -- this probe is strictly additive.
+    PATH here deliberately excludes any real reg.exe (which on a real
+    Windows host lives in System32, not on this replaced PATH), proving
+    the absence case rather than merely outranking a real binary."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    captured = tmp_path / "captured.txt"
+    _stub(bindir / "wscript.exe", f'printf "%s\\n" "$@" > "{captured}"')
+    _stub(bindir / "cygpath", 'shift; printf "%s" "$1"')
+    env = _controlled_env(path=f"{bindir}:/usr/bin:/bin", TMPDIR=str(tmp_path))
+    out = tmp_path / "out.log"
+    pid = tmp_path / "pid"
+    r = _run(
+        f'. "{LIB}"; _remember_detach_windows "{out}" "{pid}" echo hi; echo "RC=$?"; sleep 0.2',
+        env,
+    )
+    assert "RC=0" in r.stdout, r.stdout + r.stderr
+    assert captured.exists(), "a missing reg.exe must not block the hidden route"
+
+
+@_NO_BASH
 def test_detach_windows_resolves_bare_bash_argv_to_absolute_path(tmp_path):
     """#1002 review: session-end-hook.sh and agy-stop-hook.sh both hand
     _remember_detach_windows a bare "bash" as the real command's own
@@ -500,12 +684,15 @@ def test_every_nohup_detach_site_guards_with_the_shared_helper():
     _remember_detach_windows (or the inline is-windows check that gates it)
     within a few lines above it, so a future spawn copying the OLD
     unguarded shape gets caught here rather than shipping unnoticed."""
-    # session-start-hook.sh is deliberately NOT in this list: wiring it in
-    # pushed that hook's own compiled size over its 120 KiB release budget
-    # (check_release_tree.py's HOOK_SCRIPT_MAX_BYTES), with no margin left
-    # to absorb it -- see the DEFERRED comment at its own (unchanged)
-    # nohup detach site. Reinstate it here once a follow-up frees enough
-    # of that hook's own byte budget to add the wiring back.
+    # session-start-hook.sh itself is deliberately NOT in this list (#1006):
+    # it never sources lib-detach.sh or calls _remember_detach_windows
+    # directly -- that would inline lib-detach.sh's whole compiled body
+    # into session-start-hook.sh's own output, over its 120 KiB release
+    # budget (check_release_tree.py's HOOK_SCRIPT_MAX_BYTES). Instead it
+    # calls scripts/consolidation-launch.sh, a separate, non-hook file
+    # that sources lib-detach.sh and calls _remember_detach_windows in ITS
+    # OWN process -- that file is the real guarded site, so it is what
+    # this list names.
     #
     # session-end-hook.sh and agy-stop-hook.sh are ALSO deliberately not in
     # this list, as of #1002 CI round 5's own scope narrowing: those two
@@ -514,11 +701,10 @@ def test_every_nohup_detach_site_guards_with_the_shared_helper():
     # self-redetach loses the hook's stdin JSON payload (a wscript-launched
     # child does not inherit it the way `nohup ... &` does), a real product
     # regression caught by the pre-existing test_windows_native_hook_cwd_448.py
-    # test going red on this PR's own Windows CI legs. This PR keeps the
-    # hidden launcher to post-tool-hook.sh's save only -- the one site the
-    # reporter actually measured flashing a console every few minutes.
+    # test going red on this PR's own Windows CI legs.
     sites = [
         REPO_ROOT / "scripts" / "post-tool-hook.sh",
+        REPO_ROOT / "scripts" / "consolidation-launch.sh",
     ]
     for site in sites:
         text = site.read_text(encoding="utf-8")

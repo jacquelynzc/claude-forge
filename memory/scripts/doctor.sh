@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ============================================================================
 # doctor.sh — User-facing diagnostics command for the Remember plugin
 # ============================================================================
@@ -61,6 +61,10 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# #1083: the shared resolver lib write-handoff.sh and doctor.sh both
+# source -- see its own header for the full mechanism.
+source "$SCRIPT_DIR/lib-session-store.sh"
+
 # Session id, sanitized at the point of entry -- same restriction
 # session-start-hook.sh applies before ever using it in a filename. Ported
 # from write-handoff.sh's own #776 fix so both --json and the human report
@@ -71,48 +75,50 @@ if [ -z "${_DOCTOR_SESSION_ID#.}" ] || [ -z "${_DOCTOR_SESSION_ID#..}" ] \
     _DOCTOR_SESSION_ID=""
 fi
 
+# #1083: read the session-keyed pointer SessionStart published OUTSIDE
+# every project store, the same way write-handoff.sh does, BEFORE any
+# guessing from cwd. _DOCTOR_POINTER_DIR holds the REMEMBER_DIR
+# write-handoff.sh would actually use, when one is available.
+_DOCTOR_POINTER_DIR=""
+if [ -n "$_DOCTOR_SESSION_ID" ]; then
+    _doctor_pointer_val=$(_remember_session_store_read "$_DOCTOR_SESSION_ID") && _DOCTOR_POINTER_DIR="$_doctor_pointer_val"
+    unset _doctor_pointer_val
+fi
+
 # _doctor_trial_remember_dir <candidate-project-dir>
-# Prints the REMEMBER_DIR that candidate would resolve to, by running the
-# same resolve-paths.sh + lib-memory-dir.sh chain the real resolution below
-# uses, in a subshell -- mirrors write-handoff.sh's own _wh_trial_remember_dir
-# (#776/#827). Prints nothing and exits nonzero if the chain itself fails.
+# Thin wrapper over the shared lib's own trial function (#1083) -- kept
+# under this name so nothing else referencing it by name needs to change.
 _doctor_trial_remember_dir() {
-    (
-        CLAUDE_PROJECT_DIR="$1"
-        export CLAUDE_PROJECT_DIR
-        REMEMBER_PATHS_SOFT_FAIL=1 source "$SCRIPT_DIR/resolve-paths.sh" >/dev/null 2>&1 || exit 1
-        source "$SCRIPT_DIR/lib-memory-dir.sh" >/dev/null 2>&1 || exit 1
-        [ -n "${REMEMBER_DIR:-}" ] || exit 1
-        printf '%s\n' "$REMEMBER_DIR"
-    )
+    _remember_session_store_trial_dir "$1"
 }
 
 # _doctor_resolve_project_dir_candidate <git-root>
-# #827: the #802 blanket git-root preference below (both --json and the
-# human report) breaks a project deliberately started from a repository
-# SUBDIRECTORY -- the same shape write-handoff.sh's own #776 fix
-# disambiguates -- by routing the report onto the enclosing repository's
-# store instead of the subdirectory project's own. When $(pwd) and the git
-# toplevel disagree AND this session's id is known, prefer whichever
-# candidate's own store already carries THIS session's session-keyed
-# handoff hint (#738); fall back to the toplevel, unchanged, when neither or
-# both do (the #743/#802 shape: an accidental `cd`, no session hint
-# published anywhere for this session).
+# FALLBACK ONLY, reached only when _DOCTOR_POINTER_DIR above is empty
+# (#1083) -- a session that predates the pointer. #827: the #802 blanket
+# git-root preference below (both --json and the human report) breaks a
+# project deliberately started from a repository SUBDIRECTORY -- the same
+# shape write-handoff.sh's own #776 fix disambiguates -- by routing the
+# report onto the enclosing repository's store instead of the subdirectory
+# project's own. Delegates the walk itself to the shared lib
+# (_remember_session_store_ancestor_candidate) and, on an ambiguous result
+# (more than one ancestor claims this session, #1083 review), WARNs rather
+# than refusing outright -- doctor.sh's whole purpose is to always report
+# something, not to withhold a report the way write-handoff.sh's REFUSED
+# exit code does.
+# NOT called via command substitution at its own call sites below -- same
+# reason the shared lib's own ancestor-candidate function documents: the
+# ambiguous flag is a second return value set as a global, and a `$(...)`
+# subshell would swallow it. Sets _DOCTOR_RESOLVE_RESULT and
+# _DOCTOR_AMBIGUOUS; callers read both after calling this directly.
 _doctor_resolve_project_dir_candidate() {
     _doctor_git_root="$1"
-    if [ -n "$_doctor_git_root" ] && [ "$_doctor_git_root" != "$(pwd)" ] && [ -n "$_DOCTOR_SESSION_ID" ]; then
-        _doctor_rd_cwd=$(_doctor_trial_remember_dir "$(pwd)") || _doctor_rd_cwd=""
-        _doctor_rd_gitroot=$(_doctor_trial_remember_dir "$_doctor_git_root") || _doctor_rd_gitroot=""
-        _doctor_cwd_has_hint=0
-        _doctor_gitroot_has_hint=0
-        [ -n "$_doctor_rd_cwd" ] && [ -f "$_doctor_rd_cwd/tmp/handoff-path.$_DOCTOR_SESSION_ID" ] && _doctor_cwd_has_hint=1
-        [ -n "$_doctor_rd_gitroot" ] && [ -f "$_doctor_rd_gitroot/tmp/handoff-path.$_DOCTOR_SESSION_ID" ] && _doctor_gitroot_has_hint=1
-        if [ "$_doctor_cwd_has_hint" = 1 ] && [ "$_doctor_gitroot_has_hint" = 0 ]; then
-            _doctor_git_root=""
-        fi
-        unset _doctor_rd_cwd _doctor_rd_gitroot _doctor_cwd_has_hint _doctor_gitroot_has_hint
+    _DOCTOR_RESOLVE_RESULT="$_doctor_git_root"
+    _DOCTOR_AMBIGUOUS=0
+    if [ -z "$_DOCTOR_POINTER_DIR" ] && [ -n "$_doctor_git_root" ] && [ "$_doctor_git_root" != "$(pwd)" ] && [ -n "$_DOCTOR_SESSION_ID" ]; then
+        _remember_session_store_ancestor_candidate "$_doctor_git_root" "$_DOCTOR_SESSION_ID"
+        _DOCTOR_RESOLVE_RESULT="$_REMEMBER_SESSION_STORE_RESULT"
+        _DOCTOR_AMBIGUOUS="$_REMEMBER_SESSION_STORE_AMBIGUOUS"
     fi
-    printf '%s' "$_doctor_git_root"
     unset _doctor_git_root
 }
 
@@ -155,7 +161,8 @@ if [ "${1:-}" = "--json" ]; then
         # repo at all. Same pattern write-handoff.sh's own #743 fix
         # established.
         _DOCTOR_JSON_GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || _DOCTOR_JSON_GIT_ROOT=""
-        _DOCTOR_JSON_GIT_ROOT=$(_doctor_resolve_project_dir_candidate "$_DOCTOR_JSON_GIT_ROOT")
+        _doctor_resolve_project_dir_candidate "$_DOCTOR_JSON_GIT_ROOT"
+        _DOCTOR_JSON_GIT_ROOT="$_DOCTOR_RESOLVE_RESULT"
         if [ -n "$_DOCTOR_JSON_GIT_ROOT" ]; then
             CLAUDE_PROJECT_DIR="$_DOCTOR_JSON_GIT_ROOT"
         else
@@ -225,6 +232,14 @@ if [ "${1:-}" = "--json" ]; then
 
     source "$SCRIPT_DIR/lib-memory-dir.sh"
 
+    # #1083: the pointer -- read above, before any cwd-based guessing --
+    # names the actual REMEMBER_DIR directly. Overrides whatever the
+    # CLAUDE_PROJECT_DIR guess above computed, same as write-handoff.sh.
+    if [ -n "$_DOCTOR_POINTER_DIR" ]; then
+        REMEMBER_DIR="$_DOCTOR_POINTER_DIR"
+        REMEMBER_DIR_UNSAFE=0
+    fi
+
     # #517: both sides forward-slashed before the `==`-glob comparison --
     # REMEMBER_DIR and PROJECT_DIR both arrive backslash-separated on
     # msys/cygwin, and `[[ == ]]`'s own glob only ever splits on '/', so an
@@ -243,8 +258,23 @@ if [ "${1:-}" = "--json" ]; then
         _JSON_STATE="resolved"
     fi
 
-    printf '{"schema_version":1,"state":"%s","remember_dir":"%s","storage_mode":"%s","project_dir":"%s"}\n' \
-        "$_JSON_STATE" "$(_json_escape "$REMEMBER_DIR")" "$_JSON_STORAGE_MODE" "$(_json_escape "$PROJECT_DIR")"
+    # #920 scheduler review round 2, item 4: lib-memory-dir.sh (sourced just
+    # above) always exports REMEMBER_DIR_UNSAFE now, but nothing in this
+    # --json surface ever read it -- a caller parsing this had no way to
+    # learn that REMEMBER_DIR was refused as unsafe and every save site is
+    # silently no-op'ing, short of re-deriving the same predicate itself.
+    # Always present, true or false, rather than an absent key a caller
+    # could mistake for "not applicable" -- the same reasoning this file's
+    # own three-state `state` ladder gives for not folding distinct
+    # conditions into one key's absence.
+    if [ "${REMEMBER_DIR_UNSAFE:-0}" = 1 ]; then
+        _JSON_REMEMBER_DIR_UNSAFE="true"
+    else
+        _JSON_REMEMBER_DIR_UNSAFE="false"
+    fi
+
+    printf '{"schema_version":1,"state":"%s","remember_dir":"%s","remember_dir_unsafe":%s,"storage_mode":"%s","project_dir":"%s"}\n' \
+        "$_JSON_STATE" "$(_json_escape "$REMEMBER_DIR")" "$_JSON_REMEMBER_DIR_UNSAFE" "$_JSON_STORAGE_MODE" "$(_json_escape "$PROJECT_DIR")"
     exit 0
 fi
 
@@ -322,7 +352,8 @@ if [ -z "${CLAUDE_PROJECT_DIR:-}" ]; then
     # to $(pwd), unchanged, when the cwd is not inside a git repo at all.
     # Same pattern write-handoff.sh's own #743 fix established.
     _DOCTOR_GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || _DOCTOR_GIT_ROOT=""
-    _DOCTOR_GIT_ROOT=$(_doctor_resolve_project_dir_candidate "$_DOCTOR_GIT_ROOT")
+    _doctor_resolve_project_dir_candidate "$_DOCTOR_GIT_ROOT"
+    _DOCTOR_GIT_ROOT="$_DOCTOR_RESOLVE_RESULT"
     if [ -n "$_DOCTOR_GIT_ROOT" ]; then
         CLAUDE_PROJECT_DIR="$_DOCTOR_GIT_ROOT"
     else
@@ -360,7 +391,41 @@ echo "OK   PIPELINE_DIR       = $PIPELINE_DIR"
 # lib-slug.sh itself, so session_dir_slug/claude_projects_dir are available
 # without going through detect-tools.sh's exit-prone python check.
 source "$SCRIPT_DIR/lib-memory-dir.sh"
-echo "OK   REMEMBER_DIR       = $REMEMBER_DIR"
+
+# #1083: the pointer -- read above, before any cwd-based guessing -- names
+# the actual REMEMBER_DIR directly. Overrides whatever the
+# CLAUDE_PROJECT_DIR guess above computed, same as write-handoff.sh. When
+# the ancestor-walk fallback found this ambiguous (and no pointer exists),
+# say so here -- doctor.sh always reports something; it never silently
+# withholds the way write-handoff.sh's REFUSED exit does.
+if [ -n "$_DOCTOR_POINTER_DIR" ]; then
+    REMEMBER_DIR="$_DOCTOR_POINTER_DIR"
+    REMEMBER_DIR_UNSAFE=0
+elif [ "${_DOCTOR_AMBIGUOUS:-0}" = 1 ]; then
+    echo "WARN Session-store resolution: more than one candidate store matched"
+    echo "     this session, with no session-start pointer to disambiguate --"
+    echo "     write-handoff.sh would REFUSE to write rather than guess. The"
+    echo "     REMEMBER_DIR reported below is this diagnostic's best-effort"
+    echo "     fallback (the enclosing repository's own store), which may not"
+    echo "     be where a note would actually land."
+fi
+
+# #920 scheduler review round 2, item 4: this line used to print "OK" for
+# REMEMBER_DIR unconditionally, even when lib-memory-dir.sh's own
+# REMEMBER_DIR_UNSAFE=1 meant every downstream save site had already
+# refused to touch it -- the refusal itself is logged only to stderr
+# (which Claude Code hides for an exit-0 hook, and user-prompt-hook.sh/
+# capture-gap-check.sh both discard it outright), so this report was the
+# one place left that could have said so and did not.
+if [ "${REMEMBER_DIR_UNSAFE:-0}" = 1 ]; then
+    echo "FAIL REMEMBER_DIR       = $REMEMBER_DIR (refused as unsafe)"
+    echo "     Not absolute (or not a recognised drive-letter/UNC form), or it"
+    echo "     carries an embedded newline/CR -- every mkdir/save site this"
+    echo "     plugin has is refusing to touch this value. Fix the data_dir"
+    echo "     template in config.json (or whatever produced this value)."
+else
+    echo "OK   REMEMBER_DIR       = $REMEMBER_DIR"
+fi
 
 # lib-memory-dir.sh returns early when already loaded, and the slug helpers
 # live in lib-slug.sh, so they are not guaranteed to be defined by the source
@@ -403,6 +468,21 @@ _PYTHON_OK=1
 if [ "$_DT_STATUS" -ne 0 ]; then
     _PYTHON_OK=0
     echo "FAIL Python: ${_DT_LOG:-no usable python found (tried python3, python, py -3, py)}"
+    # #1007: the FATAL text above (relayed verbatim from detect-tools.sh,
+    # which cannot grow it -- it is inlined into every compiled hook and
+    # #1005 left only 37 bytes of budget, #1006) never names the floor
+    # itself. doctor.sh is not inlined, so it can afford to: re-source
+    # detect-tools.sh in lazy mode (skips the candidate probe and its
+    # `exit 1` entirely -- this only needs the floor constants it sets
+    # as plain variables near the top of the file) to recover
+    # _REMEMBER_PY_FLOOR_MAJOR/_MINOR, which the subshell probe above
+    # could not leak out to this shell.
+    _PY_FLOOR=$(export _REMEMBER_LAZY_PYTHON=1
+        source "$SCRIPT_DIR/detect-tools.sh" >/dev/null 2>&1
+        echo "${_REMEMBER_PY_FLOOR_MAJOR}.${_REMEMBER_PY_FLOOR_MINOR}")
+    if [[ "$_PY_FLOOR" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        echo "     need Python ${_PY_FLOOR}+ -- install a newer Python."
+    fi
     echo "WARN jq: skipped (python detection failed first)"
 else
     # Safe to source for real now — the subshell probe already proved this
@@ -1034,7 +1114,7 @@ if [ -s "$_SUMMARY_FAILURE_MARKER" ]; then
     fi
     unset _SF_FILES
     echo "FAIL summarizer: last attempt failed${_SF_DETAIL:+: $_SF_DETAIL}"
-    # Same marker family _isolation_may_be_the_cause (pipeline/haiku.py) scans
+    # Same marker family _isolation_may_be_the_cause (pipeline/summarizer.py) scans
     # for -- an expired login reads as a generic failure here, so this is the
     # one lowercased substring match worth doing in bash rather than naming
     # a specific remedy for every kind of failure, which would be as wrong
@@ -1057,6 +1137,103 @@ if [ -s "$_SUMMARY_FAILURE_MARKER" ]; then
 else
     echo "OK   No summarizer failure recorded ($_SUMMARY_FAILURE_MARKER empty or absent)"
 fi
+echo ""
+
+# ── 6a-2. Dropped summarizer spans (#1052) ──────────────────────────────────
+# The summarizer call SUCCEEDING and the span actually being KEPT are two
+# different claims, and #870's own counter above only ever tracked the
+# first: a reject gate firing (the model's reply refused, or the validator
+# judged it "not an entry header") is a successful call that drops real
+# work, so max_summary_failures never counts it and tmp/last-summary-failure
+# is never written for it either. The reporter's own observation: three
+# [validate] REJECTED spans over four days, plus ten more ([haiku] REJECTED
+# and plain missing-header cases) while 0.33.0 and 0.43.1 both ran, and
+# doctor said "Summarizer failures: OK" and "capture is working" throughout
+# -- the call succeeded every time.
+#
+# Counted across every daily log present, same walk as #870/#1003 above
+# (log rotation already bounds how many exist) -- not windowed to "today"
+# specifically, since a dropped span from yesterday that nobody has looked
+# at since is exactly as real as one from this morning.
+echo "-- Dropped summarizer spans (#1052) --"
+_remember_rs_glob_dir=$(_remember_forward_slash "$REMEMBER_DIR")
+_RS_FILES=()
+for _rs_f in "$_remember_rs_glob_dir"/logs/memory-*.log; do
+    [ -f "$_rs_f" ] && _RS_FILES+=("$_rs_f")
+done
+_RS_COUNT=0
+_RS_LAST_LINE=""
+if [ "${#_RS_FILES[@]}" -gt 0 ]; then
+    _RS_OLD_IFS="$IFS"
+    IFS=$'\n'
+    _RS_SORTED=($(printf '%s\n' "${_RS_FILES[@]}" | LC_ALL=C sort))
+    IFS="$_RS_OLD_IFS"
+    unset _RS_OLD_IFS
+    for _rs_f in "${_RS_SORTED[@]}"; do
+        _rs_count_file=$(grep -cE '\[(validate|haiku|summarizer)\] REJECTED' "$_rs_f" 2>/dev/null)
+        [ -z "$_rs_count_file" ] && _rs_count_file=0
+        [ "$_rs_count_file" -eq 0 ] && continue
+        _RS_COUNT=$((_RS_COUNT + _rs_count_file))
+        _RS_LAST_LINE=$(grep -E '\[(validate|haiku|summarizer)\] REJECTED' "$_rs_f" 2>/dev/null | tail -n 1)
+    done
+    unset _RS_SORTED
+fi
+unset _RS_FILES _remember_rs_glob_dir _rs_f _rs_count_file
+if [ "$_RS_COUNT" -gt 0 ]; then
+    # #898 round 8 convention: hold the double quote in a variable rather
+    # than writing it backslash-escaped -- the plugin directory's scanner
+    # mis-tracks an escaped quote. Sibling warnings in this file already use
+    # this (e.g. the git-backup/git-reconcile hooks' own copies).
+    printf -v _rs_dq '\042'
+    # #1052: this counts REJECTED log lines, i.e. rejection EVENTS -- a span
+    # that was rejected once and then retried successfully (or is still
+    # mid-retry) contributes to this count without ever being dropped. Say
+    # "rejection(s)", not "span(s) dropped": only a span that exhausts
+    # thresholds.max_rejected_retries is actually dropped, and the detail
+    # text below says so.
+    echo "WARN $_RS_COUNT rejection(s) hit a reject gate (summarizer refusal or"
+    echo "     ${_rs_dq}not an entry header${_rs_dq}) across the logs present -- the call"
+    echo "     succeeded each time, so this is invisible to the Summarizer"
+    # #1052 (second half): the position no longer advances past a rejected
+    # span on the first refusal. save-session.sh now retries it, up to
+    # thresholds.max_rejected_retries consecutive rejections of the SAME
+    # span, before giving up. The model's refusal text is kept at
+    # tmp/rejected-*.md on every rejection either way; a span that exhausts
+    # its retries ALSO gets its raw, unsummarized text parked at
+    # tmp/dropped-span-*.md before the position finally advances past it.
+    echo "     failures check above. A rejected span is retried (see"
+    echo "     thresholds.max_rejected_retries) before the position advances"
+    echo "     past it. The refusal text is always kept at"
+    echo "     $REMEMBER_DIR/tmp/rejected-*.md; a span that exhausts its"
+    echo "     retries also has its raw span text parked at"
+    echo "     $REMEMBER_DIR/tmp/dropped-span-*.md. Most recent reject:"
+    echo "     $_RS_LAST_LINE"
+    unset _rs_dq
+else
+    echo "OK   No rejections recorded (no [validate]/[haiku]/[summarizer] REJECTED line in the logs present)"
+fi
+# Final-review finding: the WARN above counts REJECTION EVENTS from the log
+# text, not how many spans actually got PARKED (dropped, unsummarized) --
+# the two numbers can differ (a span rejected once and later retried
+# successfully adds to the event count without ever being parked), and
+# neither tells an operator in plain words how many files are actually
+# sitting there or where. Count the parked files directly and say so,
+# independent of whether any REJECTED line is still in the logs present
+# (log rotation can age those lines out while the parked file itself is
+# still sitting in tmp/, since the two have different retention).
+_remember_rs_parked_glob_dir=$(_remember_forward_slash "$REMEMBER_DIR")
+_RS_PARKED=0
+for _rs_p in "$_remember_rs_parked_glob_dir"/tmp/dropped-span-*.md; do
+    [ -f "$_rs_p" ] && _RS_PARKED=$((_RS_PARKED + 1))
+done
+unset _remember_rs_parked_glob_dir _rs_p
+if [ "$_RS_PARKED" -gt 0 ]; then
+    echo "     $_RS_PARKED span(s) are currently parked, unsummarized, in"
+    echo "     $REMEMBER_DIR/tmp/ (dropped-span-*.md) -- each exhausted its"
+    echo "     retries (or was dropped on the session's final flush) and will"
+    echo "     never be retried. The newest 20 are kept."
+fi
+unset _RS_COUNT _RS_LAST_LINE _RS_PARKED
 echo ""
 
 # ── 6b. SessionStart duration (#706) ────────────────────────────────────────
@@ -1093,7 +1270,7 @@ unset _remember_ss_glob_dir _SS_LATEST_LOG _SS_LAST_LINE _ss_f
 
 # #898, round 4: the "Legacy recovery-token config (#860)" section that used
 # to live here is removed entirely. It scanned the daily log for a "NOTICE:"
-# line pipeline/haiku.py no longer writes (#898 round 4 removed the presence
+# line pipeline/summarizer.py no longer writes (#898 round 4 removed the presence
 # check that produced it) -- this diagnostic would only ever report "OK"
 # from here on, which is not a check worth keeping.
 
