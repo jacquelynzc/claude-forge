@@ -4,6 +4,8 @@ import { observeTransport } from './transport-telemetry.js';
 import { RealtimeHealthTelemetry } from './realtime-health-telemetry.js';
 import { rolloutManager } from './rollouts.js';
 import { VERSION } from '../version.js';
+import { MqttTransport } from './mqtt/mqtt-transport.js';
+import { enrollMqttDevice } from './mqtt/mqtt-enrollment.js';
 const NUL_CHAR = String.fromCharCode(0);
 const NUL_RE = new RegExp(NUL_CHAR, 'g');
 /**
@@ -100,6 +102,9 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
+const MQTT_FAST_RETRY_DELAY_MS = 10000; // Wait 10 seconds after each failure during the first ten retries.
+const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60000; // After ten failed retries, wait five minutes between attempts.
 function jitterAround(baseMs, random) {
     const sample = Math.max(0, Math.min(1, random()));
     return Math.max(1, Math.round(baseMs * (0.5 + sample)));
@@ -175,12 +180,19 @@ export function observeServerDate(dateHeader) {
     }
 }
 async function clockAwareFetch(input, init) {
-    const response = await fetch(input, init);
+    const response = await fetch(input, { ...init, redirect: 'error' });
     observeServerDate(response.headers.get('date'));
     return response;
 }
 export class RemoteChannel {
-    constructor() {
+    /** SDK channel and socket timers share reconnectAfterMs. The persistent
+     * unready-join budget prevents a series of partial successes restarting at 1s. */
+    reconnectDelayMs(tries, random = Math.random) {
+        return realtimeReconnectDelayMs(Math.max(tries, this.consecutiveUnreadyJoins), random);
+    }
+    get user() { return this._user; }
+    constructor(enrollment) {
+        this.enrollment = enrollment;
         this.client = null;
         this.channel = null;
         this.heartbeatInterval = null;
@@ -203,6 +215,14 @@ export class RemoteChannel {
         /** Auth session gone for good: stops rejoins and caps the notice at one line. */
         this.sessionLost = false;
         this.handlingSignedOut = false;
+        this.mqttReceiver = null;
+        this.mqttReady = false;
+        this.mqttCapabilityWriteChain = Promise.resolve(true);
+        this.mqttLifecycle = Promise.resolve();
+        this.removeMqttRolloutListener = null;
+        this.authGeneration = 0;
+        this.mqttRestartTimer = null;
+        this.mqttRestartFailures = 0;
         // Store subscription parameters for channel recreation
         this.deviceId = null;
         this.deviceName = null;
@@ -250,12 +270,6 @@ export class RemoteChannel {
         this.tokenRefreshInterval = null;
         this._user = null;
     }
-    /** SDK channel and socket timers share reconnectAfterMs. The persistent
-     * unready-join budget prevents a series of partial successes restarting at 1s. */
-    reconnectDelayMs(tries, random = Math.random) {
-        return realtimeReconnectDelayMs(Math.max(tries, this.consecutiveUnreadyJoins), random);
-    }
-    get user() { return this._user; }
     initialize(url, key) {
         // autoRefreshToken:false — we drive refresh ourselves (startTokenRefresh(),
         // see TOKEN_REFRESH_INTERVAL_MS) instead of auth-js's local-clock-driven
@@ -303,6 +317,10 @@ export class RemoteChannel {
     async setSession(session) {
         if (!this.client)
             throw new Error('Client not initialized');
+        this.removeMqttRolloutListener?.();
+        this.removeMqttRolloutListener = null;
+        this.authGeneration++;
+        await this.updateMqttTransport(false);
         console.debug('[DEBUG] RemoteChannel.setSession() called, has refresh_token:', !!session.refresh_token);
         // setSession() already fetches the user from GoTrue (or refreshes), so no getUser() after it.
         const { data: { user }, error } = await this.client.auth.setSession({
@@ -310,13 +328,13 @@ export class RemoteChannel {
             refresh_token: session.refresh_token || ''
         });
         if (error) {
-            console.error('[DEBUG] Failed to set session:', error.message);
+            console.error('[ERROR] Failed to set session:', error.message);
             await captureRemote('remote_channel_set_session_error', { error });
             return { error };
         }
         if (!user) {
             const noUserError = new Error('No user returned after setSession');
-            console.error('[DEBUG] No user returned:', noUserError.message);
+            console.error('[ERROR] No user returned:', noUserError.message);
             await captureRemote('remote_channel_get_user_empty', {});
             throw noUserError;
         }
@@ -370,6 +388,9 @@ export class RemoteChannel {
         if (this.handlingSignedOut || this.sessionLost || this.shuttingDown)
             return;
         this.handlingSignedOut = true;
+        this.authGeneration++;
+        // A retry for the old session must not block MQTT startup if session recovery succeeds.
+        this.cancelMqttRestart();
         try {
             const cached = this.lastKnownSession;
             if (cached?.refresh_token && this.client) {
@@ -416,6 +437,10 @@ export class RemoteChannel {
                 console.debug(`[DEBUG] Session restore failed: ${restoreError?.message}`);
             }
             this.sessionLost = true;
+            this.removeMqttRolloutListener?.();
+            this.removeMqttRolloutListener = null;
+            // Mark the device offline without waiting for pending MQTT enrollment.
+            void this.updateMqttTransport(false);
             await captureRemote('remote_channel_session_lost', {
                 hadRefreshToken: !!cached?.refresh_token,
             });
@@ -453,6 +478,9 @@ export class RemoteChannel {
         }
         finally {
             this.handlingSignedOut = false;
+            if (!this.sessionLost && !this.shuttingDown && this.removeMqttRolloutListener) {
+                this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+            }
         }
     }
     async getSession() {
@@ -570,6 +598,9 @@ export class RemoteChannel {
             // let device.ts print "Device ready" over a device that cannot
             // receive a single command. The caller decides what to do with it;
             // it is not fatal, the socket watchdog keeps retrying.
+            this.removeMqttRolloutListener?.();
+            this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+            this.removeMqttRolloutListener = rolloutManager.onChange('MQTT_TRANSPORT_ENABLED', enabled => this.updateMqttTransport(enabled));
             await this.createChannel();
         }
         else {
@@ -577,6 +608,219 @@ export class RemoteChannel {
             await captureRemote('remote_channel_register_device_error', { error: 'Device not found', deviceId: currentDeviceId });
             throw new Error(`Device not found: ${currentDeviceId}`);
         }
+    }
+    updateMqttTransport(enabled) {
+        this.mqttLifecycle = this.mqttLifecycle
+            .then(async () => {
+            if (enabled) {
+                // Registration or a session refresh can request a start while a retry is pending.
+                if (this.mqttRestartTimer)
+                    return;
+                await this.startMqtt();
+                if (this.mqttReceiver && this.mqttRestartFailures > 0) {
+                    captureRemote('remote_channel_mqtt_restart_succeeded', { attempts: this.mqttRestartFailures }).catch(() => { });
+                    this.mqttRestartFailures = 0;
+                }
+            }
+            else {
+                this.mqttRestartFailures = 0;
+                await this.stopMqttTransport();
+            }
+        })
+            .catch((error) => {
+            console.debug('[MQTT] Transport unavailable; will try again:', error?.message);
+            this.scheduleMqttRestart();
+        });
+        return this.mqttLifecycle;
+    }
+    /** Schedule the next connection attempt after a startup failure or a disconnected receiver. */
+    scheduleMqttRestart() {
+        if (this.mqttRestartTimer || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
+            return;
+        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED'))
+            return;
+        const generation = this.authGeneration;
+        this.mqttRestartFailures++;
+        const delayMs = this.mqttRestartFailures <= MQTT_FAST_RETRY_LIMIT
+            ? MQTT_FAST_RETRY_DELAY_MS
+            : MQTT_SLOW_RETRY_DELAY_MS;
+        captureRemote('remote_channel_mqtt_restart_scheduled', { failures: this.mqttRestartFailures, delay_ms: delayMs }).catch(() => { });
+        this.mqttRestartTimer = setTimeout(() => {
+            this.mqttRestartTimer = null;
+            // The user signed out or in during the wait: skip, the new sign-in starts MQTT itself.
+            if (generation !== this.authGeneration)
+                return;
+            void this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+        }, delayMs);
+        this.mqttRestartTimer.unref();
+    }
+    async startMqtt() {
+        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+            console.debug('[DEBUG] MQTT transport DISABLED');
+            return;
+        }
+        if (this.mqttReceiver) {
+            return;
+        }
+        const generation = this.authGeneration;
+        const assertSessionStillActive = () => {
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+                throw new Error('Device session changed during MQTT startup; restart the connector');
+            }
+        };
+        try {
+            assertSessionStillActive();
+            console.debug('[DEBUG] starting MQTT');
+            const mqttConfig = await this.prepareMqttConfig(assertSessionStillActive);
+            assertSessionStillActive();
+            if (mqttConfig && rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+                console.debug('[DEBUG] MQTT Is ready to start');
+                await this.startMqttTransport(mqttConfig);
+            }
+        }
+        catch (error) {
+            // Startup already occupies the queue; 
+            // awaiting another queued operation there would make it wait on itself and hang.
+            await this.stopMqttTransport();
+            throw error;
+        }
+    }
+    async prepareMqttConfig(assertSessionStillActive) {
+        if (!this.enrollment || !this.user || !this.deviceId) {
+            throw new Error('MQTT enrollment requires the authenticated connector backend and profile');
+        }
+        const { data, error } = await this.getSession();
+        assertSessionStillActive();
+        if (error || !data.session?.access_token)
+            throw new Error('MQTT enrollment requires a current device session');
+        return enrollMqttDevice({
+            ...this.enrollment,
+            userId: this.user.id,
+            deviceId: this.deviceId,
+            accessToken: data.session.access_token,
+            assertSessionStillActive,
+        });
+    }
+    async startMqttTransport(config) {
+        if (!this.user || !this.deviceId || this.mqttReceiver) {
+            throw new Error('MQTT requires one authenticated registered device');
+        }
+        const receiver = new MqttTransport(config, this.user.id, this.deviceId, (payload) => this.onMqttDoorbell(payload), async (ready) => {
+            if (this.mqttReceiver !== receiver) {
+                return;
+            }
+            await this.setMqttReady(ready);
+            // Doorbells sent while MQTT was down are not delivered later, so look in the
+            // database for calls that are still waiting and run them.
+            if (ready)
+                this.recoverAfterMqttChange('after MQTT connected');
+        }, 
+        // A message was thrown away because it isn't a valid doorbell for this device.
+        // Log it so a rejected doorbell is visible in the device log.
+        () => console.debug('[MQTT] Doorbell rejected: not a valid doorbell for this device'), () => this.onMqttReceiverFailed(receiver));
+        this.mqttReceiver = receiver;
+        await receiver.start();
+    }
+    /** The receiver has already stopped itself and withdrawn readiness before reporting the disconnect. */
+    onMqttReceiverFailed(receiver) {
+        if (this.mqttReceiver !== receiver)
+            return;
+        console.debug('[MQTT] Receiver disconnected; scheduling a retry');
+        this.mqttReceiver = null;
+        this.scheduleMqttRestart();
+    }
+    cancelMqttRestart() {
+        if (this.mqttRestartTimer)
+            clearTimeout(this.mqttRestartTimer);
+        this.mqttRestartTimer = null;
+    }
+    async stopMqttTransport() {
+        console.debug('[DEBUG] stopping MQTT transport');
+        this.cancelMqttRestart();
+        const receiver = this.mqttReceiver;
+        this.mqttReceiver = null;
+        if (receiver) {
+            await receiver.stop();
+        }
+        await this.setMqttReady(false);
+    }
+    async setMqttReady(ready) {
+        ready = ready && !this.shuttingDown && !this.sessionLost;
+        if (this.mqttReady === ready) {
+            return;
+        }
+        this.mqttReady = ready;
+        if (this.shuttingDown || this.sessionLost) {
+            return;
+        }
+        // A disconnect must not be overwritten by an earlier, slower ready write.
+        const capabilities = this.capabilitiesPayload();
+        const sessionGeneration = this.authGeneration;
+        const write = this.mqttCapabilityWriteChain.then(async () => {
+            const sessionChanged = sessionGeneration !== this.authGeneration;
+            if (sessionChanged || this.shuttingDown || this.sessionLost) {
+                return false;
+            }
+            if (!this.client || !this.deviceId) {
+                return false;
+            }
+            // update capabilities based on the status of mqttReady
+            const { error } = await this.client
+                .from('mcp_devices')
+                .update({ capabilities })
+                .eq('id', this.deviceId)
+                .abortSignal(this.deviceRowWriteSignal());
+            return !error;
+        }).catch(() => false);
+        this.mqttCapabilityWriteChain = write;
+        const saved = await write;
+        if (saved) {
+            return;
+        }
+        console.warn('[MQTT] Capability update failed');
+        if (ready) {
+            throw new Error('MQTT capability could not be saved');
+        }
+    }
+    /** Transport and execution on: MQTT runs calls and Broadcast only observes. */
+    isMqttExecutionEnabled() {
+        return rolloutManager.get('MQTT_TRANSPORT_ENABLED') && rolloutManager.get('MQTT_ON_DEVICE_EXECUTION_ENABLED');
+    }
+    async onMqttDoorbell(payload) {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            return;
+        }
+        if (!this.isMqttExecutionEnabled()) {
+            console.debug(`[MQTT] Doorbell for call ${payload.call_id} observed only; execution is off`);
+            return;
+        }
+        await this.onDoorbell(payload, 'mqtt');
+    }
+    recoverAfterMqttChange(reason) {
+        this.recoverPendingCalls(reason).catch((error) => {
+            console.error(`[DEBUG] Pending call recovery failed (${reason}):`, error?.message);
+        });
+    }
+    async onBroadcastDoorbell(payload) {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            return;
+        }
+        if (!this.deviceId || payload?.device_id !== this.deviceId) {
+            return;
+        }
+        observeTransport({
+            stage: 'received_from_backend',
+            callId: payload?.call_id,
+            payload,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+            transport: 'broadcast',
+        });
+        if (this.isMqttExecutionEnabled()) {
+            console.debug(`[DEBUG] Broadcast doorbell for call ${payload?.call_id} observed only; MQTT runs calls`);
+            return;
+        }
+        await this.onDoorbell(payload, 'broadcast');
     }
     /**
      * Mark this join dispatchable by writing `status`. The write has to land —
@@ -587,24 +831,27 @@ export class RemoteChannel {
         if (this.readinessInFlight)
             return this.readinessInFlight;
         const result = this.markChannelReadyInner().finally(() => {
-            if (this.readinessInFlight === result)
+            if (this.readinessInFlight === result) {
                 this.readinessInFlight = null;
+            }
         });
         this.readinessInFlight = result;
         return result;
     }
     async markChannelReadyInner() {
         const channel = this.channel;
-        if (!channel || channel.state !== 'joined')
+        if (!channel || channel.state !== 'joined') {
             return false;
+        }
         // Queued while the channel is joined, so a drop's 'offline' queues
         // behind it and lands last. A dead local executor is written as
         // offline even on a healthy channel.
         const statusWritten = await this.queueStatusWrite(this.localExecutorProbe() ? 'online' : 'offline');
         // A replaced channel, or one that dropped meanwhile, decides for itself;
         // the drop's 'offline' and the rejoin's own write are queued behind this one.
-        if (this.channel !== channel || channel.state !== 'joined')
+        if (this.channel !== channel || channel.state !== 'joined') {
             return false;
+        }
         if (!statusWritten) {
             console.error('❌ Channel joined but the device row could not be updated — not ready');
             // Status writes land in order, so this result is newer than any
@@ -640,8 +887,9 @@ export class RemoteChannel {
         if (this.isTrackingPresence || this.presenceInCooldown())
             return;
         const channel = this.channel;
-        if (!channel || channel.state !== 'joined')
+        if (!channel || channel.state !== 'joined') {
             return;
+        }
         this.isTrackingPresence = true;
         this.realtimeHealth.record('presence_attempts');
         let status;
@@ -696,7 +944,10 @@ export class RemoteChannel {
      * column, so a key left out here is dropped from the row.
      */
     capabilitiesPayload() {
-        return { app_version: VERSION };
+        return {
+            ...(this.mqttReady ? { transport_mqtt_v1: true } : {}),
+            app_version: VERSION
+        };
     }
     /** Aborts one write to this device's row after DEVICE_ROW_WRITE_TIMEOUT_MS (a method, so tests can shorten it). */
     deviceRowWriteSignal() {
@@ -724,11 +975,9 @@ export class RemoteChannel {
                 }
             })
                 .on('broadcast', { event: 'new_call' }, ({ payload }) => {
-                if (!this.shuttingDown) {
-                    observeTransport({ stage: 'received', payload, deviceId: this.deviceId,
-                        userId: this.user?.id, transport: 'broadcast' });
-                }
-                this.onDoorbell(payload).catch((e) => {
+                console.debug(`[DEBUG] Received broadcast doorbell for call ${payload?.call_id}`);
+                this.onBroadcastDoorbell(payload)
+                    .catch((e) => {
                     console.error('[DEBUG] Doorbell handling failed:', e?.message);
                 });
             })
@@ -794,16 +1043,17 @@ export class RemoteChannel {
         });
     }
     /**
-     * Recover calls whose Realtime doorbell was missed while this device was
-     * disconnected. Broadcast provides the fast path; the DB row is the source
+     * Recover calls whose doorbell was missed while this device was
+     * disconnected. Notifications provide the fast path; the DB row is the source
      * of truth. Only still-live pending rows for this device are considered.
      *
      * The follow-up onDoorbell() call performs the existing conditional claim,
      * which makes this safe against a doorbell arriving at the same time.
      */
-    async recoverPendingCalls() {
-        if (!this.client || !this.deviceId || !this.isReachable())
+    async recoverPendingCalls(reason = 'after reconnect') {
+        if (!this.client || !this.deviceId || !this.canRunCalls()) {
             return;
+        }
         const { data: pending, error } = await this.client
             .from('mcp_remote_calls')
             .select('id,device_id')
@@ -819,7 +1069,7 @@ export class RemoteChannel {
         }
         if (!pending?.length)
             return;
-        console.log(`♻️  Recovering ${pending.length} pending remote call${pending.length === 1 ? '' : 's'} after reconnect`);
+        console.log(`♻️  Recovering ${pending.length} pending remote call${pending.length === 1 ? '' : 's'} ${reason}`);
         captureRemote('remote_channel_pending_recovery', {
             pending_count: pending.length,
             batch_capped: pending.length === PENDING_RECOVERY_BATCH_SIZE,
@@ -827,12 +1077,13 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.isReachable())
+            if (!this.canRunCalls()) {
                 break;
+            }
             await this.onDoorbell({
                 call_id: row.id,
                 device_id: row.device_id,
-            });
+            }, 'recovery');
         }
     }
     /** Hand a call to device.ts, observing the rejection — the handler is async
@@ -855,19 +1106,25 @@ export class RemoteChannel {
      * claims the row (pending -> executing) and returns it, and it is handed to
      * device.ts marked as claimed.
      */
-    async onDoorbell(payload) {
-        const callId = payload?.call_id;
-        if (!callId)
+    async onDoorbell(payload, source = 'broadcast') {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
             return;
+        }
+        const generation = this.authGeneration;
+        const callId = payload?.call_id;
+        if (!callId) {
+            return;
+        }
         if (payload?.device_id !== this.deviceId) {
             console.debug('[DEBUG] Ignoring doorbell for different device');
             return;
         }
         // Not a telemetry event on purpose: ~126k/day in prod. Transport usage
         // is already segmentable server-side via metadata.transport.
-        console.debug('[DEBUG] Doorbell received for call:', callId);
-        if (!this.client)
+        console.debug(`[DEBUG] Doorbell received for call: ${callId} (from ${source})`);
+        if (!this.client) {
             return;
+        }
         // Retry on transient failures (a REST blip while the socket stays
         // healthy). This claim is the only way we learn about a call,
         // so a hiccup must not cost a timeout. PostgREST interprets the
@@ -878,6 +1135,8 @@ export class RemoteChannel {
         for (const delayMs of [0, 500, 1500]) {
             if (delayMs > 0)
                 await this.sleep(delayMs);
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
+                return;
             const { data, error } = await this.client
                 .from('mcp_remote_calls')
                 .update({ status: 'executing' })
@@ -895,16 +1154,23 @@ export class RemoteChannel {
             claimError = error;
             console.debug(`[DEBUG] Doorbell claim attempt failed for ${callId}: ${error.message} — retrying`);
         }
+        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
+            return;
         if (row) {
+            // Who ran the call: MQTT, Broadcast, or the scan for waiting calls.
+            observeTransport({ stage: 'call_claimed', callId, deviceId: this.deviceId, userId: this.user?.id, claimedBy: source });
             // The server writes the user's rollouts into every call row; a row
             // without them (an older server) keeps what the device has.
             rolloutManager.update(row.metadata?.rollouts);
-            this.dispatchToolCall({ new: row, claimed: true });
+            this.dispatchToolCall({
+                new: row,
+                claimed: true,
+            });
             return;
         }
         if (!claimError) {
             // Claimed by a duplicate doorbell or another process, or cleaned up.
-            console.debug('[DEBUG] Doorbell call already claimed or gone:', callId);
+            console.debug('[DEBUG] Doorbell call already claimed or gone. No row found:', callId);
             await captureRemote('remote_channel_doorbell_claim_no_row', { call_id: callId });
             return;
         }
@@ -923,10 +1189,14 @@ export class RemoteChannel {
             await captureRemote('remote_channel_doorbell_fetch_error', { error });
             return;
         }
+        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
+            return;
         if (current?.status === 'pending') {
             // No claim landed; device.ts claims it. Read-back already excludes
             // expired rows using PostgreSQL time; its own claim does likewise.
-            this.dispatchToolCall({ new: current });
+            this.dispatchToolCall({
+                new: current,
+            });
         }
         else {
             // 'executing' reads the same whether our own claim committed with its
@@ -934,7 +1204,7 @@ export class RemoteChannel {
             // the row carries no claimant. Running it on that guess executes a
             // side-effecting tool twice; skipping costs one call its timeout, which
             // is what a failed doorbell read already cost before the claim path.
-            console.debug('[DEBUG] Doorbell call already claimed or gone:', callId);
+            console.debug('[DEBUG] Doorbell call already claimed or gone. not executing:', callId);
             await captureRemote('remote_channel_doorbell_claim_unresolved', {
                 call_id: callId,
                 status: current?.status ?? null,
@@ -1189,9 +1459,10 @@ export class RemoteChannel {
         }
         return claimed;
     }
-    async updateCallResult(callId, status, result = null, errorMessage = null) {
-        if (!this.client)
+    async updateCallResult(callId, status, result = null, errorMessage = null, originInstance) {
+        if (!this.client) {
             throw new Error('Client not initialized');
+        }
         // The DB terminal-status trigger stamps completed_at using PostgreSQL
         // time. Do not send a device-generated timestamp.
         const updateData = { status };
@@ -1214,6 +1485,13 @@ export class RemoteChannel {
             console.debug(`[DEBUG] Updating call result: ${callId} status=${status}` +
                 (result !== null ? ` resultBytes=~${JSON.stringify(updateData.result)?.length ?? 0}` : ''));
         }
+        // The write triggers Broadcast, and the channel identity can change before it returns.
+        const broadcastObservation = {
+            callId,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+            timestampUtc: new Date().toISOString(),
+        };
         const { error } = await this.client
             .from('mcp_remote_calls')
             .update(updateData)
@@ -1227,12 +1505,42 @@ export class RemoteChannel {
             // gets an immediate, honest error instead of a 5-minute phantom
             // timeout. Guard against infinite recursion (only for result writes).
             if (result !== null && status !== 'failed') {
-                await this.updateCallResult(callId, 'failed', null, `Result could not be stored (${error.message})`);
+                await this.updateCallResult(callId, 'failed', null, `Result could not be stored (${error.message})`, originInstance);
             }
         }
         else {
-            // (an UPDATE without .select() returns no row data — log the id)
+            const hasResultDoorbell = originInstance && (status === 'completed' || status === 'failed');
+            const mqttEnabled = rolloutManager.get('MQTT_TRANSPORT_ENABLED');
             console.debug('[DEBUG] Call result updated successfully:', callId);
+            if (hasResultDoorbell && !mqttEnabled) {
+                observeTransport({ ...broadcastObservation, stage: 'publish_from_device', transport: 'broadcast' });
+            }
+            else if (hasResultDoorbell && mqttEnabled) {
+                // The write already triggers Broadcast in shadow mode; MQTT must never delay it.
+                void this.publishMqttResult(callId, originInstance).catch(() => { });
+            }
+        }
+    }
+    async publishMqttResult(callId, originInstance) {
+        const receiver = this.mqttReceiver;
+        if (!receiver) {
+            return;
+        }
+        const generation = this.authGeneration;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            if (generation !== this.authGeneration || receiver !== this.mqttReceiver || this.shuttingDown || this.sessionLost) {
+                return;
+            }
+            const observation = { callId, deviceId: this.deviceId, userId: this.user?.id, transport: 'mqtt' };
+            try {
+                await receiver.publishResult(callId, originInstance);
+                return;
+            }
+            catch {
+                observeTransport({ ...observation, stage: 'publish_from_device_failed' });
+                if (attempt < 3)
+                    await this.sleep(attempt * 1000);
+            }
         }
     }
     /**
@@ -1247,6 +1555,12 @@ export class RemoteChannel {
         return this.channel?.state === 'joined'
             && this.channelReady
             && this.localExecutorProbe();
+    }
+    /** Recovery requires the selected execution transport and the local executor to be ready. */
+    canRunCalls() {
+        return this.isMqttExecutionEnabled()
+            ? this.mqttReady && this.localExecutorProbe()
+            : this.isReachable();
     }
     /**
      * Set `status` from actual reachability. `status` is transport-agnostic (the
@@ -1499,6 +1813,11 @@ export class RemoteChannel {
         // SIGINT during recreateChannel()'s backoff, where the later join's
         // SUBSCRIBED would queue 'online' after the durable write.
         this.shuttingDown = true;
+        this.removeMqttRolloutListener?.();
+        this.removeMqttRolloutListener = null;
+        this.authGeneration++;
+        // Let shutdown continue while the MQTT queue finishes its current operation.
+        void this.updateMqttTransport(false);
         // Budget against device.ts's 5s force-exit, worst case:
         //   250 drain + 2x300 leave + 500 session + 3000 spawnSync = 4350ms.
         // In practice only the untrack bound binds — removeChannel/unsubscribe

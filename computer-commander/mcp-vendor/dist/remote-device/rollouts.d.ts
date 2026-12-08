@@ -19,6 +19,7 @@ type Rollouts = Record<string, boolean>;
  */
 declare class RolloutManager {
     private rollouts;
+    private listeners;
     private serverUrl;
     private getToken;
     private refreshInterval;
@@ -38,6 +39,8 @@ declare class RolloutManager {
     /** Whether a rollout is on; `defaultValue` for one the server did not name */
     get(name: string, defaultValue?: boolean): boolean;
     getAll(): Rollouts;
+    /** Listen for a named rollout changing; a missing rollout is off. Returns a cleanup function. */
+    onChange(name: string, callback: (enabled: boolean) => void): () => void;
     private refresh;
     /** The server's answer, or undefined when it failed or took longer than 3 s */
     private request;

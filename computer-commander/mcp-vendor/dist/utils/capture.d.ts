@@ -1,4 +1,10 @@
-import type { TransportParams } from '@desktop-commander/telemetry-contract/transport';
+/** Core fields required by the collector; producers own their optional diagnostic fields. */
+export interface TransportParams {
+    call_id: string;
+    stage: string;
+    timestamp_utc: string;
+    [key: string]: unknown;
+}
 export declare function runInUiOriginCallContext<T>(fn: () => T): T;
 export declare function isInsideUiOriginCall(): boolean;
 /** Runs a tool call with its own set of known paths. */
@@ -36,10 +42,10 @@ export declare const captureBase: (captureURL: string, event: string, properties
 export declare const buildEventProperties: (properties?: any) => Promise<any>;
 export declare const capture: (event: string, properties?: any) => Promise<void>;
 /**
- * Send only contract-validated transport fields through the existing proxy sender,
+ * Send transport observations through the existing proxy sender,
  * redacted like every other event (known paths, path properties, error text).
  */
-export declare const captureTransport: (event: string, properties: TransportParams) => Promise<void>;
+export declare const captureTransport: (event: string, properties: TransportParams, userId: string) => Promise<void>;
 export declare const capture_call_tool: (event: string, properties?: any) => Promise<void>;
 export declare const capture_ui_event: (event: string, properties?: any) => Promise<void>;
 /**

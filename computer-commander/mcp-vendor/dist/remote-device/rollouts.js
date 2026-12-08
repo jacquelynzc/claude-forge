@@ -24,6 +24,7 @@ const REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 class RolloutManager {
     constructor() {
         this.rollouts = {};
+        this.listeners = new Set();
         this.serverUrl = '';
         this.getToken = async () => null;
         this.refreshInterval = null;
@@ -65,6 +66,12 @@ class RolloutManager {
     getAll() {
         return { ...this.rollouts };
     }
+    /** Listen for a named rollout changing; a missing rollout is off. Returns a cleanup function. */
+    onChange(name, callback) {
+        const listener = { name, callback };
+        this.listeners.add(listener);
+        return () => { this.listeners.delete(listener); };
+    }
     async refresh() {
         const callRowUpdatesBefore = this.callRowUpdates;
         const rollouts = await this.request();
@@ -82,6 +89,7 @@ class RolloutManager {
             throw new Error('No session token');
         const response = await fetch(`${this.serverUrl}/device/rollouts`, {
             headers: { Authorization: `Bearer ${token}` },
+            redirect: 'error',
         });
         if (!response.ok)
             throw new Error(`HTTP ${response.status}`);
@@ -93,8 +101,20 @@ class RolloutManager {
     replace(rollouts) {
         if (JSON.stringify(rollouts) === JSON.stringify(this.rollouts))
             return;
+        const previous = this.rollouts;
         this.rollouts = { ...rollouts };
         console.debug('Rollouts:', this.getAll());
+        for (const { name, callback } of this.listeners) {
+            const enabled = this.rollouts[name] ?? false;
+            if (enabled === (previous[name] ?? false))
+                continue;
+            try {
+                callback(enabled);
+            }
+            catch {
+                console.debug('[Rollouts] Change listener failed:', name);
+            }
+        }
     }
 }
 /** A name -> on/off object */

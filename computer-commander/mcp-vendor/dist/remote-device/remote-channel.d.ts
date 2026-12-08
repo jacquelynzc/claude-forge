@@ -20,6 +20,11 @@ export interface AuthSession {
 export declare class ChannelUnreachableError extends Error {
     constructor(message: string);
 }
+export type BroadcastDoorbell = {
+    call_id: string;
+    device_id: string;
+    user_id?: string;
+};
 interface DeviceData {
     user_id: string;
     device_name: string;
@@ -39,6 +44,7 @@ export declare function watchdogRecreateDelayMs(tries: number, random?: () => nu
 export declare function presenceRecoveryDelayMs(failures: number, random?: () => number): number;
 export declare function observeServerDate(dateHeader: string | null): void;
 export declare class RemoteChannel {
+    private readonly enrollment?;
     private client;
     private channel;
     private heartbeatInterval;
@@ -60,6 +66,14 @@ export declare class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost;
     private handlingSignedOut;
+    private mqttReceiver;
+    private mqttReady;
+    private mqttCapabilityWriteChain;
+    private mqttLifecycle;
+    private removeMqttRolloutListener;
+    private authGeneration;
+    private mqttRestartTimer;
+    private mqttRestartFailures;
     private deviceId;
     private deviceName;
     private onToolCall;
@@ -101,6 +115,9 @@ export declare class RemoteChannel {
     private tokenRefreshInterval;
     private _user;
     get user(): User | null;
+    constructor(enrollment?: {
+        serverUrl: string;
+    } | undefined);
     initialize(url: string, key: string): void;
     /**
      * Teach the channel how to ask whether the local executor is alive.
@@ -153,6 +170,22 @@ export declare class RemoteChannel {
         error: null;
     }>;
     registerDevice(capabilities: any, currentDeviceId: string | undefined, deviceName: string, onToolCall: (payload: any) => void): Promise<void>;
+    private updateMqttTransport;
+    /** Schedule the next connection attempt after a startup failure or a disconnected receiver. */
+    private scheduleMqttRestart;
+    private startMqtt;
+    private prepareMqttConfig;
+    private startMqttTransport;
+    /** The receiver has already stopped itself and withdrawn readiness before reporting the disconnect. */
+    private onMqttReceiverFailed;
+    private cancelMqttRestart;
+    private stopMqttTransport;
+    private setMqttReady;
+    /** Transport and execution on: MQTT runs calls and Broadcast only observes. */
+    private isMqttExecutionEnabled;
+    private onMqttDoorbell;
+    private recoverAfterMqttChange;
+    private onBroadcastDoorbell;
     /**
      * Mark this join dispatchable by writing `status`. The write has to land —
      * Supabase reports a refused write in the result rather than by throwing.
@@ -180,8 +213,8 @@ export declare class RemoteChannel {
     /** Create and subscribe the private channel (initial join and recreation). */
     private createChannel;
     /**
-     * Recover calls whose Realtime doorbell was missed while this device was
-     * disconnected. Broadcast provides the fast path; the DB row is the source
+     * Recover calls whose doorbell was missed while this device was
+     * disconnected. Notifications provide the fast path; the DB row is the source
      * of truth. Only still-live pending rows for this device are considered.
      *
      * The follow-up onDoorbell() call performs the existing conditional claim,
@@ -235,7 +268,8 @@ export declare class RemoteChannel {
      * actually guarantees exactly-once within a process.
      */
     markCallExecuting(callId: string): Promise<boolean>;
-    updateCallResult(callId: string, status: string, result?: any, errorMessage?: string | null): Promise<void>;
+    updateCallResult(callId: string, status: string, result?: any, errorMessage?: string | null, originInstance?: string): Promise<void>;
+    private publishMqttResult;
     /**
      * Reachable means all of it is true at once: the private channel is
      * joined, the join's status write landed, and the local executor answers.
@@ -245,6 +279,8 @@ export declare class RemoteChannel {
      * and `status`.
      */
     private isReachable;
+    /** Recovery requires the selected execution transport and the local executor to be ready. */
+    private canRunCalls;
     /**
      * Set `status` from actual reachability. `status` is transport-agnostic (the
      * server filters on it), so it must not follow one channel's health — the

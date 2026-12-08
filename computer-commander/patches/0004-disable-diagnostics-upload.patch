@@ -1,10 +1,10 @@
 diff --git a/src/remote-device/diagnostics/upload.ts b/src/remote-device/diagnostics/upload.ts
-index 26a8da9..c954eaa 100644
+index 3a39c6e..39c0464 100644
 --- a/src/remote-device/diagnostics/upload.ts
 +++ b/src/remote-device/diagnostics/upload.ts
 @@ -1,6 +1,12 @@
  import fs from 'fs';
- import path from 'path';
+ import { getRemoteDeviceConfigPath } from '../remote-utils.js';
  
 +// LOCAL FORK PATCH: returns true always. It is a function, not a const, so
 +// TypeScript cannot fold it - the disabled function bodies below stay

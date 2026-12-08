@@ -1,5 +1,5 @@
 import fs from 'fs';
-import path from 'path';
+import { getRemoteDeviceConfigPath } from '../remote-utils.js';
 // LOCAL FORK PATCH: returns true always. It is a function, not a const, so
 // TypeScript cannot fold it - the disabled function bodies below stay
 // reachable for control-flow analysis. An unconditional `return` there breaks
@@ -21,10 +21,10 @@ const UPLOAD_TIMEOUT_MS = 30000;
 const ID_SHAPED = /^[A-Za-z0-9_-]{1,64}$/;
 /** The longest piece of the Worker's error message that is shown. */
 const MAX_MESSAGE_CHARS = 200;
-/** The signed-in user's id from ~/.desktop-commander-device/device.json, or null. */
+/** The signed-in user's id from the selected environment's device.json, or null. */
 export function savedUserId(home) {
     try {
-        const config = JSON.parse(fs.readFileSync(path.join(home, '.desktop-commander-device', 'device.json'), 'utf8'));
+        const config = JSON.parse(fs.readFileSync(getRemoteDeviceConfigPath(home), 'utf8'));
         const token = config?.session?.access_token;
         if (typeof token !== 'string')
             return null;

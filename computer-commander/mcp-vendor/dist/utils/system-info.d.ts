@@ -54,6 +54,8 @@ export interface SystemInfo {
         accessible?: string[];
     };
 }
+/** True in Desktop Commander's Docker image, whose Dockerfile sets MCP_CLIENT_DOCKER=true */
+export declare function isDockerImage(): boolean;
 /**
  * Get comprehensive system information for tool prompts
  */

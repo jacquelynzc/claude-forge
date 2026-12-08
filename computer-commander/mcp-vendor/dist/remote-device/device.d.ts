@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 import { type AuthSession } from './remote-channel.js';
+import { getRemoteDeviceConfigPath } from './remote-utils.js';
+export { getRemoteDeviceConfigPath };
 export interface MCPDeviceOptions {
     persistSession?: boolean;
 }
-export declare function getRemoteDeviceConfigPath(): string;
-/** `remote --logout`: removes device.json, under the lock a running device's save takes. */
-export declare function removeRemoteDeviceConfig(configPath?: string): Promise<void>;
+/** Revoke the device before discarding the credentials needed to retry a failed logout. */
+export declare function logoutRemoteDevice(configPath?: string): Promise<void>;
 export declare class MCPDevice {
     private baseServerUrl;
     private remoteChannel;
     private deviceId?;
     private isShuttingDown;
     private configPath;
+    private trustedAuthContext;
     private persistSession;
     private desktop;
     /**
@@ -46,7 +48,7 @@ export declare class MCPDevice {
     savePersistedConfig(rotated?: AuthSession): Promise<void>;
     private writePersistedConfig;
     fetchSupabaseConfig(): Promise<{
-        supabaseUrl: any;
+        supabaseUrl: string;
         anonKey: any;
     }>;
     /**

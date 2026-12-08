@@ -3,36 +3,8 @@ import { DEFAULT_COMMAND_TIMEOUT, MAX_PROCESS_WAIT_MS } from './config.js';
 import { configManager } from './config-manager.js';
 import { capture } from "./utils/capture.js";
 import { analyzeProcessState, STATE_DETECTION_TAIL_CHARS } from './utils/process-detection.js';
-import { getDefaultShell, getShellSpawnArgs } from './utils/shell.js';
+import { getCommandShell, getShellEnvironment, getShellSpawnArgs } from './utils/shell.js';
 import { terminateProcessTree } from './utils/process-tree.js';
-/**
- * Standard Windows PATHEXT value, used to repair a corrupted PATHEXT before
- * spawning child shells.
- *
- * On some Windows Claude Desktop / DXT launches the server process inherits a
- * broken PATHEXT (observed as ".CPL" only). Because we build the child env from
- * { ...process.env }, that broken value would propagate into every spawned
- * shell, stripping ".EXE" and breaking resolution of git / node / python / rg /
- * etc. (and even full-path .exe invocations under PowerShell). See issue #481.
- */
-const STANDARD_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC';
-/**
- * Return a healthy PATHEXT for spawned Windows shells.
- * - Unset           -> use the standard list.
- * - Missing ".EXE"  -> corrupted; merge the standard list with whatever was
- *                      present (preserves any extra extensions, order-stable).
- * - Otherwise       -> leave the inherited value untouched.
- */
-function getRepairedPathExt() {
-    const current = process.env.PATHEXT;
-    if (!current)
-        return STANDARD_PATHEXT;
-    const exts = current.split(';').map(e => e.trim().toUpperCase()).filter(Boolean);
-    if (!exts.includes('.EXE')) {
-        return [...new Set([...STANDARD_PATHEXT.split(';'), ...exts])].join(';');
-    }
-    return current;
-}
 const OUTPUT_STREAMS = ['stdout', 'stderr'];
 function newStreamTails() {
     return { stdout: { text: '', chars: 0, turn: 0 }, stderr: { text: '', chars: 0, turn: 0 } };
@@ -97,7 +69,7 @@ export class TerminalManager {
             // If there's an error getting the config, fall back to the default shell
         }
         // Get the shell from config if not specified
-        const shellToUse = shell || config.defaultShell || getDefaultShell();
+        const shellToUse = getCommandShell(shell, config.defaultShell);
         const waitLimit = getProcessWaitLimit(timeoutMs, maxWaitMs);
         // For REPL interactions, we need to ensure stdin, stdout, and stderr are properly configured
         // Note: No special stdio options needed here, Node.js handles pipes by default
@@ -110,22 +82,13 @@ export class TerminalManager {
         // Get the appropriate spawn configuration for the shell, with login flags where appropriate
         const spawnConfig = getShellSpawnArgs(shellToUse, enhancedCommand);
         const spawnOptions = {
-            env: {
-                ...process.env,
-                TERM: 'xterm-256color' // Better terminal compatibility
-            },
+            // PATHEXT and ProgramData repaired on Windows; TERM for better terminal compatibility.
+            env: getShellEnvironment(),
             windowsHide: true // Prevent visible console windows on Windows
         };
         // Add shell option if needed (for unknown shells)
         if (spawnConfig.useShellOption) {
             spawnOptions.shell = spawnConfig.useShellOption;
-        }
-        // Repair PATHEXT on Windows before spawning. On some Windows DXT launches
-        // the server process inherits a corrupted PATHEXT (e.g. ".CPL"), which we
-        // would otherwise propagate via { ...process.env } and break command
-        // resolution (git, node, python, rg, ...) in the spawned shell. See #481.
-        if (process.platform === 'win32' && spawnOptions.env) {
-            spawnOptions.env.PATHEXT = getRepairedPathExt();
         }
         // On Windows, when we invoke cmd.exe directly and pass the user's command as a
         // single argument, Node/libuv applies MSVCRT-style quoting that escapes embedded
@@ -252,8 +215,8 @@ export class TerminalManager {
             if (pendingProcessError) {
                 forwardProcessError(pendingProcessError);
             }
-            childProcess.stdout.on('data', (data) => {
-                const text = data.toString();
+            // Decode each pipe separately so a UTF-8 character can span multiple chunks.
+            childProcess.stdout.setEncoding('utf8').on('data', (text) => {
                 const now = Date.now();
                 if (!firstOutputTime)
                     firstOutputTime = now;
@@ -290,8 +253,7 @@ export class TerminalManager {
                     });
                 }
             });
-            childProcess.stderr.on('data', (data) => {
-                const text = data.toString();
+            childProcess.stderr.setEncoding('utf8').on('data', (text) => {
                 const now = Date.now();
                 if (!firstOutputTime)
                     firstOutputTime = now;

@@ -3,13 +3,17 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { getDefaultShell, resolveShellPath } from './shell.js';
+/** True in Desktop Commander's Docker image, whose Dockerfile sets MCP_CLIENT_DOCKER=true */
+export function isDockerImage() {
+    return process.env.MCP_CLIENT_DOCKER === 'true';
+}
 /**
  * Detect container environment and type
  */
 function detectContainerEnvironment() {
     // Method 1: Check environment variables first (most reliable when set)
     // Docker-specific
-    if (process.env.MCP_CLIENT_DOCKER === 'true') {
+    if (isDockerImage()) {
         return { isContainer: true, containerType: 'docker', orchestrator: null };
     }
     // Kubernetes detection

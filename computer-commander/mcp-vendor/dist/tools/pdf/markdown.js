@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'pat
 import { pdf2md } from './lib/pdf2md.js';
 import { CONFIG_FILE } from '../../config.js';
 import { LazyPackage } from '../../utils/lazy-package.js';
+import { isDockerImage } from '../../utils/system-info.js';
 const isUrl = (source) => source.startsWith('http://') || source.startsWith('https://');
 // Cached Chrome path to avoid repeated lookups
 let cachedChromePath = null; // null = not checked yet
@@ -580,6 +581,7 @@ async function installChrome() {
 /**
  * Find or install Chrome for PDF generation
  * Priority: 1. Puppeteer cache, 2. System Chrome, 3. Install Chrome
+ * (in Desktop Commander's Docker image the system's Chromium comes first)
  * Results are cached to avoid repeated lookups
  */
 async function getChromePath() {
@@ -593,8 +595,9 @@ async function getChromePath() {
     }
     // Start the check
     chromeCheckPromise = (async () => {
-        // 1. Check puppeteer cache first (exact compatible version)
-        const cachedChrome = findPuppeteerChrome();
+        // 1. Check puppeteer cache first (exact compatible version). Not in the Docker image: the
+        // Chrome Puppeteer downloads can't start on Alpine, and the image has its own Chromium
+        const cachedChrome = isDockerImage() ? undefined : findPuppeteerChrome();
         if (cachedChrome) {
             await pruneOldPuppeteerChromeBuilds(cachedChrome.executablePath);
             cachedChromePath = cachedChrome.executablePath;
@@ -703,7 +706,8 @@ export async function parseMarkdownToPdf(markdown, options = {}) {
             // Chrome runs on the render's own profile whatever the caller asked for
             // (launch_options.args is dropped by resolveRender; userDataDir is overridden here)
             userDataDir: undefined,
-            args: [profile.arg],
+            // In the Docker image Chromium can't start its sandbox (and as root refuses to start without one); the container keeps it apart
+            args: [profile.arg, ...(isDockerImage() ? ['--no-sandbox'] : [])],
         });
         await browser.setCookie({ ...server.cookie, domain: 'localhost', path: '/', httpOnly: true });
         // The config mdToPdf() would build, on our server's port

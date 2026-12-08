@@ -10,7 +10,7 @@ rather than re-cloned, so the bytes here are the bytes that were in use.
 | caveman | https://github.com/JuliusBrussee/caveman | commit 0d95a81d35a9 | ~/.claude/plugins/cache/caveman/caveman/0d95a81d35a9/ |
 | superpowers | https://github.com/obra/superpowers.git | 6.1.1 | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/ |
 | humanizer | https://github.com/blader/humanizer.git | 2.8.2 | ~/.claude/plugins/cache/humanizer/humanizer/2.8.2/ |
-| computer-commander | https://github.com/wonderwhy-er/DesktopCommanderMCP.git | v0.3.1 (tag) | re-cloned from upstream 2026-09-22, updated to v0.2.52 on 2026-10-05, to v0.3.1 on 2026-10-24 |
+| computer-commander | https://github.com/wonderwhy-er/DesktopCommanderMCP.git | v0.3.5 (tag) | re-cloned from upstream 2026-09-22, updated to v0.2.52 on 2026-10-05, to v0.3.1 on 2026-10-24, to v0.3.5 on 2026-12-08 |
 | memory (remember) | https://github.com/Digital-Process-Tools/claude-remember.git | v0.43.1 (tag) | re-cloned from upstream 2026-10-15 |
 | unity-dev (unity) | https://github.com/Unity-Technologies/unity-agent-plugin | 0.1.8-beta, commit 759ad5fe88dd | re-cloned from upstream 2026-11-01 |
 | game-trends (game-trend-skills) | https://github.com/malicaki/game-trend-skills | 0.1.0, commit b073dc7bae3c | re-cloned from upstream 2026-11-01 |
@@ -465,6 +465,58 @@ changes to already-tracked `dist`/`node_modules` files but not the 34 new
 modules that were not in git. Fixed in the follow-up commit with
 `git add -f`. The same commit fixes a raw newline inside the `description`
 string in `plugin.json` that made it invalid JSON.
+
+### Updated to v0.3.5, 1.8.0
+
+Update to v0.3.5 prepared 2026-12-08 (plugin 1.7.0 to 1.8.0, marketplace
+1.15.1 to 1.16.0). Applied with
+`scripts/update-computer-commander.sh v0.3.5 --apply`.
+
+0002 applied clean. 0001, 0003 and 0004 failed against v0.3.5 and were
+re-derived by hand; all four now apply clean to a pristine v0.3.5 checkout,
+and `tsc --noEmit` passes on the patched tree.
+
+What moved:
+
+- `captureTransport()` now takes a third argument, `userId`, so the 0001 hunk
+  was re-anchored. It still posts through `postTelemetryPayload()`, which is
+  guarded, and the function now has its own guard too.
+- `package.json`: the `postinstall` line, the `setup`, `setup:debug` and
+  `remove` scripts and the installer `cp` in `build` are re-removed by 0003.
+  The upstream `postinstall` also ran `verify-ripgrep`; that goes with it, as
+  before. `bin` still names `setup` and `remove`, which point at files that no
+  longer exist. Nothing runs them.
+- `upload.ts`: import block changed, 0004 re-anchored after it.
+
+Reviewed and unchanged from v0.3.1: no new hosts in code, no new network call
+sites, every patch target still present, `captureRemote()` still delegates to
+`capture()`, remote-device mode still gated on `DC_REMOTE_DEVICE=true`
+(`src/server.ts`). Root `.js` files are the same three installers plus
+`test-listener-bug.js`.
+
+Not reviewed line by line: the other ~130 files in the v0.3.1 to v0.3.5 diff.
+
+Reviewed and left dormant: `scripts/remote/*` (new). Manual installers that
+`curl` Node.js from nodejs.org and are meant to be run by hand via `curl | sh`
+from GitHub. Nothing in the build or at runtime calls them.
+
+Dependencies: removed `@desktop-commander/telemetry-contract`,
+`https-proxy-agent`, `agent-base` and duplicate `string-width`/`strip-ansi`/
+`wrap-ansi` trees. Added `mqtt`, `mqtt-packet`, `node-forge`, `socks` (all
+remote-device, gated on `DC_REMOTE_DEVICE=true`), plus `unbash`,
+`powershell-utils` and `is-in-ssh` (code not read). No new package has a
+`preinstall`, `install` or `postinstall` script. Only
+`@vscode/ripgrep-darwin-arm64` is vendored (Apple Silicon).
+
+Verified: `__forkDisabled` 7x in `dist/utils/capture.js`, 2x in
+`dist/utils/feature-flags.js`, 2x in `dist/remote-device/diagnostics/upload.js`.
+No installer files in `dist/`, no `postinstall`. `plugin.json`,
+`marketplace.json` and `mcp-vendor/package.json` are valid JSON.
+`initialize` + `tools/list` returns `computer-commander 0.3.5` with 25 tools.
+Build output and `node_modules` force-added (`git add -f`, 1438 new files).
+
+Housekeeping in the same change: root `.gitignore` expanded and `.DS_Store`
+untracked.
 
 ## common-ground
 

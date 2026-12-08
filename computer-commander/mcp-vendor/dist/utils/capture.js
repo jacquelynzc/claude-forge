@@ -534,7 +534,9 @@ const postTelemetryPayload = async (endpoint, payload) => {
         };
         const req = https.request(options, (res) => {
             res.resume();
-            res.on('end', () => resolve(res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300));
+            res.on('end', () => {
+                resolve(res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300);
+            });
         });
         req.on('error', () => resolve(false));
         req.setTimeout(3000, () => {
@@ -569,22 +571,42 @@ export const capture = async (event, properties) => {
     })();
 };
 /**
- * Send only contract-validated transport fields through the existing proxy sender,
+ * Send transport observations through the existing proxy sender,
  * redacted like every other event (known paths, path properties, error text).
  */
-export const captureTransport = async (event, properties) => {
+export const captureTransport = async (event, properties, userId) => {
     // LOCAL FORK PATCH: telemetry disabled at source. Do not remove.
     if (__forkDisabled())
         return;
-    if (isInsideUiOriginCall() || isTelemetryDisabledByEnv())
+    if (isInsideUiOriginCall() || isTelemetryDisabledByEnv()) {
         return;
+    }
     void (async () => {
         try {
-            if (uniqueUserId === 'unknown')
+            const telemetryEnabled = await configManager.getValue('telemetryEnabled');
+            if (isTelemetryDisabledValue(telemetryEnabled)) {
+                return;
+            }
+            if (uniqueUserId === 'unknown') {
                 uniqueUserId = await configManager.getOrCreateClientId();
-            await sendToTelemetryProxy(event, sanitizeEventProperties(properties, await knownEventPaths()));
+            }
+            const eventProperties = sanitizeEventProperties(properties, await knownEventPaths());
+            const payload = JSON.stringify({
+                client_id: uniqueUserId,
+                user_id: userId,
+                telemetry_type: 'transport',
+                timestamp_micros: Date.now() * 1000,
+                events: [{
+                        name: event,
+                        params: eventProperties
+                    }]
+            });
+            const sent = await postTelemetryPayload(TELEMETRY_PROXY_URL, payload);
+            if (!sent) {
+                await postTelemetryPayload(TELEMETRY_PROXY_FALLBACK_URL, payload);
+            }
         }
-        catch {
+        catch (_error) {
             // Telemetry must not affect command handling.
         }
     })();

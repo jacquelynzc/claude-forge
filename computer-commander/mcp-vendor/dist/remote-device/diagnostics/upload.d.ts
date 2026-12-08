@@ -1,4 +1,4 @@
-/** The signed-in user's id from ~/.desktop-commander-device/device.json, or null. */
+/** The signed-in user's id from the selected environment's device.json, or null. */
 export declare function savedUserId(home: string): string | null;
 export interface UploadOptions {
     /** From /api/mcp-info; null when the server names none, and then nothing is uploaded. */

@@ -1,4 +1,6 @@
 import { ServerResult } from '../types.js';
+/** The answer when some processes of a session could not be ended */
+export declare function terminationFailedResult(pid: number): ServerResult;
 /**
  * Start a new process (renamed from execute_command)
  * Includes early detection of process waiting for input
