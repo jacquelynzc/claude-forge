@@ -6,7 +6,7 @@ rather than re-cloned, so the bytes here are the bytes that were in use.
 
 | Plugin | Upstream | Version | Imported from |
 |---|---|---|---|
-| ui-craft | https://github.com/educlopez/ui-craft.git | 1.0.0 | ~/.claude/plugins/cache/ui-craft/ui-craft/1.0.0/ |
+| ui-craft | https://github.com/educlopez/ui-craft.git | commit 37f48d9 (imported as "1.0.0"); skills, commands and agents updated to v1.0.21 on 2026-12-08; fork plugin version 1.1.0 | ~/.claude/plugins/cache/ui-craft/ui-craft/1.0.0/, then a 3-way merge |
 | caveman | https://github.com/JuliusBrussee/caveman | commit 0d95a81d35a9 | ~/.claude/plugins/cache/caveman/caveman/0d95a81d35a9/ |
 | superpowers | https://github.com/obra/superpowers.git | 6.1.1 | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/ |
 | humanizer | https://github.com/blader/humanizer.git | 2.8.2 | ~/.claude/plugins/cache/humanizer/humanizer/2.8.2/ |
@@ -49,6 +49,45 @@ unity-dev is under the Unity Companion License, which covers use and
 redistribution only with Unity-dependent projects. `LICENSE.md` is kept as
 shipped. game-trends is MIT.
 
+## ui-craft content
+
+Updated 2026-12-08 (plugin 1.0.0 to 1.1.0, marketplace 1.17.0 to 1.18.0).
+
+The import was labelled "1.0.0", but upstream's `plugin.json` says 1.0.0 at
+every release, so the label identifies nothing. Diffing the tree against
+upstream history shows it matches commit `37f48d9` (2026-07-05), plus the three
+local edits below. That commit is the real fork point. `1.1.0` is this fork's
+own version, bumped so the plugin cache cannot keep serving the old content;
+it is not an upstream version.
+
+What came in: upstream `skills/`, `commands/` and `agents/` at `v1.0.21` (147
+commits after `37f48d9`). 43 files: 41 changed, 2 new
+(`skills/ui-craft/references/coverage.md` and `metadata.md`). Applied with a
+3-way merge, base `37f48d9`, theirs `v1.0.21`, ours the fork. A dry run on a
+copy of the tree gave 40 files copied or added, 3 merged, 0 conflicts. The
+script refuses to overwrite any file that differs locally from the base.
+
+The added lines were scanned for network calls, `npx`, upload, install and
+"ignore the user" style directives. None found.
+
+Local edits, re-applied by the merge (commit 3faf7cee): `commands/finalize.md`,
+`commands/redesign.md` and `commands/start.md` call the vendored `score_ui` MCP
+tool instead of `npx ui-craft-detect`. Upstream still says
+`npx ui-craft-detect` in all three, so the next update will conflict there.
+Check them first.
+
+Not taken:
+
+- `hooks/hooks.json`: new upstream file for Cursor
+  (`preToolUse`, `${CURSOR_PLUGIN_ROOT}/scripts/detect.mjs hook-run`). Unknown
+  how Claude Code treats it, so it is not shipped.
+- `.mcp.json`: upstream now runs `npx -y ui-craft-mcp@0.9.0`, which would undo
+  the vendored server below. The fork keeps its own.
+- `cli/`, installers, `e2e/` and eval fixtures: not runtime code.
+
+Not read line by line: the other ~1000 changed files in the full
+`v1.0.0..v1.0.21` diff, which are mostly the Go CLI, installers and evals.
+
 ## ui-craft MCP server
 
 `.mcp.json` runs the MCP server from `ui-craft/mcp-vendor/`, committed to this
@@ -58,15 +97,43 @@ contacted at runtime.
 | | |
 |---|---|
 | Package | `ui-craft-mcp` |
-| Version | 0.8.2 (pinned exactly, not a range) |
-| Resolved | https://registry.npmjs.org/ui-craft-mcp/-/ui-craft-mcp-0.8.2.tgz |
-| Integrity | sha512-c6/YAbJw5k0CuWT5XrDJCzt4/BEMLwmUjRtcVyBaaobzPGUNynxaHVrMsEcScfY/pFWBIjFmPPz0VJZ8rHxU0g== |
-| Vendored | 2026-08-06 |
+| Version | 1.0.0 (pinned exactly, not a range) |
+| Resolved | https://registry.npmjs.org/ui-craft-mcp/-/ui-craft-mcp-1.0.0.tgz |
+| Integrity | sha512-YyWKRRDpL0Gr3rS0IQPOWWBnv/mbVTAz8dBgjTO9wYFEqloZoylI9zN1iFaVUURxL/+vLpNTBFxRGINGKtThtA== |
+| Vendored | 2026-08-06 (0.8.2); swapped to 1.0.0 on 2026-12-08 |
 | Verified | initialize + tools/list returns 7 tools; score_ui and its anti-slop rules execute correctly |
 
 This replaces the previous declaration `npx -y ui-craft-mcp`, which resolved
 the package from the npm registry at every session start with no version pin
 and no integrity check.
+
+### Swapped to 1.0.0, 2026-12-08
+
+0.8.2 to 1.0.0 (plugin 1.1.0 to 1.2.0, marketplace 1.18.0 to 1.19.0). 1.0.0 is
+a single bundled `dist/server.mjs` (about 2.4 MB) with no runtime dependencies,
+so the vendored `node_modules` went from about 94 packages to one. It has
+every tool 0.8.2 has plus `coverage` and `ux_coverage`, which the new
+`skills/ui-craft/references/coverage.md` refers to.
+
+Reviewed: no `fetch`, `http` or `https` requests in the bundle. The two
+`raw.githubusercontent.com` strings are ajv JSON-schema `$id`s and the
+`smoothui.dev` string is server metadata, not requests. The only child process
+is the headless Chrome launch with `--remote-debugging-port=0`, which 0.8.2
+already had. Not reviewed: the bundled libraries (MCP SDK, zod, ajv) line by
+line, which is the cost of a bundle over an on-disk dependency tree.
+
+Installed with `npm install --save-exact --ignore-scripts`; the lock records
+the integrity above. `.mcp.json` is unchanged: it still runs
+`node_modules/ui-craft-mcp/dist/server.mjs`.
+
+Incident: commit 2462f825 (computer-commander v0.3.5) deleted
+`ui-craft/mcp-vendor/node_modules` from git (3498 files, 94 packages), leaving
+`HEAD` without `ui-craft-mcp/dist/server.mjs`. The folder was missing from disk
+when that commit was staged with `git add -A`; the cause is not known. The 1.0.0
+swap re-committed `node_modules` with `git add -f`, one package. After any
+commit that touches `ui-craft/`, check that
+`git ls-files ui-craft/mcp-vendor/node_modules/ui-craft-mcp/dist/server.mjs`
+prints the path.
 
 **Why the npm package and not `ui-craft/mcp/`.** The ui-craft repo vendors its
 own MCP source at `ui-craft/mcp/`, but that source is version 0.2.0 and ships
