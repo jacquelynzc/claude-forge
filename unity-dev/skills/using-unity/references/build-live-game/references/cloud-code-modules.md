@@ -1,12 +1,12 @@
 # Cloud Code Scripts and Modules Reference
 
 Covers **Cloud Code modules**, authored natively in the Editor as Cloud Code Module (Unity) `.ccmu` assets, **legacy modules** (Cloud Code Module Reference `.ccmr`
-files that point at a .NET solution built outside Unity) and JavaScript **scripts**. For CloudBehaviours, see the CloudBehaviours reference.
+files that point at a .NET solution built outside Unity) and JavaScript **scripts**. For Cloud Behaviours, see the Cloud Behaviours reference.
 
-> **On Unity 6000.5+, create new C# modules as `.ccmu`.** They are authored inside the Unity project, compile with it, and
-> generate their client bindings at compile time — no separate solution, no `dotnet publish`. `.ccmr` is
-> legacy: on 6000.5+ maintain the ones a project already has and do not create new ones; on an older
-> Editor, new modules use `.ccmr`. On 6000.5+, if you are about to write a
+> **On Unity 6000.7+, create new C# modules as `.ccmu`.** They are authored inside the Unity project, compile with it, and
+> generate the rest of their client script at compile time — no separate solution, no `dotnet publish`. `.ccmr` is
+> legacy: on 6000.7+ maintain the ones a project already has and do not create new ones; on an older
+> Editor, new modules use `.ccmr`. On 6000.7+, if you are about to write a
 > `.sln`, a `.csproj` or a `FolderProfile.pubxml`, you are on the wrong path — see
 > [Creating a Cloud Code Module](#creating-a-cloud-code-module-ccmu) instead.
 
@@ -24,10 +24,12 @@ files that point at a .NET solution built outside Unity) and JavaScript **script
 - [Triggers](#triggers)
 - [Creating a Cloud Code Module (.ccmu)](#creating-a-cloud-code-module-ccmu)
   - [Injected Services](#injected-services-cloudcodeservice)
+  - [Logging](#logging)
   - [Registering Services](#registering-services-cloudcloudsetupcs)
 - [Module State and Persistence](#module-state-and-persistence)
   - [Evolving a persisted class](#evolving-a-persisted-class)
-- [Generated Client Bindings](#generated-client-bindings)
+- [Client Scripts (.ccmu)](#client-scripts-ccmu)
+- [Generated Bindings (.ccmr, legacy)](#generated-bindings-ccmr-legacy)
 - [Legacy Modules (.ccmr) - Maintenance Only](#legacy-modules-ccmr---maintenance-only)
 - [Code Templates](#code-templates)
 - [Deploying](#deploying)
@@ -45,8 +47,9 @@ files that point at a .NET solution built outside Unity) and JavaScript **script
 | Create a `.ccmu` module with `unity command services.cloudcode create_module`, or **Assets > Create > Services > Cloud Code Module Script** when the command is missing | Hand-writing the module's `.asmdef` files or `.ccmu` -- a module without a `.ccmu` from that command never appears in the Deployment window |
 | Set Api Compatibility Level with `unity command settings.player set` | Calling `PlayerSettings.SetApiCompatibilityLevel` from evaluated C# -- the command checks the value and reports the result |
 | A `.ccmu` module's name is its **cloud asmdef** `name` | The `.ccmu` filename -- it is only a fallback |
-| `.ccmu` client bindings are generated at **compile time** from `[CloudModuleClient]` | Clicking **Generate Bindings** -- that is the `.ccmr` flow |
-| `[CloudCodeService]` on an injected parameter of a `.ccmu` endpoint | A bare one -- the server still injects it, but it leaks into the generated client binding |
+| `.ccmu` client code is generated at **compile time** from `[CloudModuleClient]` | Clicking **Generate Bindings** -- that is the `.ccmr` flow |
+| `[CloudCodeService]` on an injected parameter of a `.ccmu` endpoint | A bare one -- the server still injects it, but it leaks into the generated client code |
+| Log with a constructor-injected `ILogger<T>`, cloud asmdef as generated | `Console.WriteLine` -- it never reaches the Cloud Code logs; adding a logging DLL to `precompiledReferences` -- none is needed |
 | `config.AddGameApiClient()` in `ICloudCodeSetup` | `config.Dependencies.AddSingleton(GameApiClient.Create())` -- `Create()` is `[Obsolete]` |
 | The generated client for a `.ccmu` module; `CallModuleEndpointAsync("Module", "Function", args)` for a legacy `.ccmr` module | `CallModuleEndpointAsync` on a `.ccmu` module, or `CallEndpointAsync` for modules |
 | `CallEndpointAsync("scriptName", args)` | `CallEndpointAsync` for modules -- scripts only |
@@ -87,6 +90,13 @@ Task<ISubscriptionEvents> SubscribeToPlayerMessagesAsync(SubscriptionEventCallba
 // Subscribe to real-time project-wide messages. Requires Wire. Same two forms.
 Task<ISubscriptionEvents> SubscribeToProjectMessagesAsync()
 Task<ISubscriptionEvents> SubscribeToProjectMessagesAsync(SubscriptionEventCallbacks callbacks)
+
+// Subscribe to messages a module sends to a scope with IPushClient.SendScopeMessageAsync. Requires Wire.
+// function is a function of module, in the scope's class, that returns IPushClient.GenerateScopeTokenAsync's
+// reply; it runs in that scope, so its access rules decide who can open the scope's channel. Same two forms.
+Task<ISubscriptionEvents> SubscribeToScopeMessagesAsync(string module, string function, CloudCodeScope scope)
+Task<ISubscriptionEvents> SubscribeToScopeMessagesAsync(string module, string function, CloudCodeScope scope,
+    SubscriptionEventCallbacks callbacks)
 ```
 
 **CRITICAL:** The first argument to `CallModuleEndpointAsync` is the **module name**, the second is the **function name**. Do NOT confuse the parameter order.
@@ -148,6 +158,12 @@ subscription.Callbacks.MessageReceived += OnMessageReceived;      // anything be
 
 Both overloads exist for `SubscribeToProjectMessagesAsync` too.
 
+A subscription receives every message on its channel from all of the game's functions, so check `MessageType` before
+deserializing `Message`; one DTO for every message misreads or throws on another function's message. Message types
+starting with `cloudbehaviour:` are reserved for Cloud Behaviours: the SDK does not deliver them to
+`SubscribeToPlayerMessagesAsync`, `SubscribeToProjectMessagesAsync` or `SubscribeToScopeMessagesAsync`, so a game function
+that sends one never reaches these subscriptions.
+
 ### `IMessageReceivedEvent` Properties
 
 | Property | Type | Description |
@@ -199,12 +215,12 @@ project:
 ## Creating a Cloud Code Module (`.ccmu`)
 
 A Cloud Code module is authored **inside the Unity project**. Its cloud code lives in an Editor-only
-assembly that Unity compiles with the rest of the project, and the client bindings are generated at
+assembly that Unity compiles with the rest of the project, and the client script's generated part is created at
 compile time. There is no solution to build, nothing to publish, and no NuGet restore.
 
 ### Requirements
 
-- Unity **6000.5** or newer.
+- Unity **6000.7** or newer.
 - `com.unity.services.cloudcode` **3.0.0** or newer.
 - **Api Compatibility Level set to `.NET Standard 2.1`**, because any other level makes the module
   compile fine and then fail to deploy with "Unsupported API Compatibility Level". The API names this
@@ -245,13 +261,13 @@ The rest of this section describes what the commands generate for you, so you ca
 result. It is not a list of files to write by hand.
 
 Always use the commands, never hand-written asmdefs, because the Deployment window lists only modules that
-have a `.ccmu` asset. A hand-built module compiles, generates bindings and passes tests, but never appears
+have a `.ccmu` asset. A hand-built module compiles, generates client code and passes tests, but never appears
 in the Deployment window, and nothing reports why. If a module is missing from
 `services.deployment list_items`, check for its `.ccmu` first.
 
 Always use the menu for a new module, because it writes the module's `.ccmu` asset along with both
 assemblies, and the Deployment window lists only modules that have a `.ccmu`. A module built from
-hand-written asmdefs alone compiles and generates bindings, but never appears in the Deployment window,
+hand-written asmdefs alone compiles and generates client code, but never appears in the Deployment window,
 and nothing reports why.
 
 If an existing module is missing from the Deployment window, check for its `.ccmu`. When there is none,
@@ -281,7 +297,7 @@ Assets/<AnyFolder>/
       CloudSetup.cs              <-- you add this; only if an endpoint injects IGameApiClient
     Client/
       MyModuleClient.asmdef      <-- ships in the player; must reference the cloud assembly
-      MyCloudCodeScriptClient.cs <-- [CloudModuleClient] partial; bindings generated into it
+      MyCloudCodeScriptClient.cs <-- [CloudModuleClient] partial; generated part added at compile time
 ```
 
 The module folder can live anywhere under `Assets/`. **No `~` suffix** -- unlike `.ccmr`, the cloud
@@ -327,12 +343,12 @@ then resolves to nothing. If the `.asmdef.meta` does not exist yet, Unity has no
 Unity wrote.
 
 Creating the module with `services.cloudcode create_module` writes the file with the right values already in it. Do not write
-a `.ccmu` by hand for a new module; only a repair of an existing module adds one by hand (see the CloudBehaviours reference).
+a `.ccmu` by hand for a new module; only a repair of an existing module adds one by hand (see the Cloud Behaviours reference).
 
 ### Deployed Module Name
 
 **The module name is the cloud assembly's `name` field, not the `.ccmu` filename.** That is the name the
-generated bindings pass to `CallModuleEndpointAsync` and the name the module deploys under. The filename
+generated client code passes to `CallModuleEndpointAsync` and the name the module deploys under. The filename
 is used only as a fallback, when the asmdef cannot be read.
 
 The creation window keeps the three in sync: module name `MyModule` produces `MyModule.ccmu`,
@@ -343,7 +359,7 @@ along with it.
 ### Cloud Assembly (`Cloud/MyModule.asmdef`)
 
 Editor-only, no engine references, not auto-referenced. It must reference Cloud Code Core and Apis; the
-source generator reference is what emits the client bindings.
+source generator reference is what emits the generated client code.
 
 ```json
 {
@@ -360,7 +376,7 @@ source generator reference is what emits the client bindings.
     "overrideReferences": true,
     "precompiledReferences": [],
     "autoReferenced": false,
-    "defineConstraints": [ "UNITY_6000_5_OR_NEWER" ],
+    "defineConstraints": [ "UNITY_6000_7_OR_NEWER" ],
     "versionDefines": [],
     "noEngineReferences": true
 }
@@ -392,12 +408,12 @@ player depend on it?
 
 - **In the Editor**, the reference is what lets the source generator see the cloud class and read its
   `[CloudCodeFunction]` methods, and what makes `[CloudModuleClient(typeof(MyCloudCodeScript))]` resolve.
-  Without it there is nothing to generate bindings from.
+  Without it there is nothing to generate client code from.
 - **In a player build**, the Editor-only cloud assembly is not linked — so the generator emits an **empty
   stub type** for each bound cloud class, purely so the `typeof(...)` in the attribute still resolves. The
   stub carries no members.
 
-The upshot: your server code never ships to players. What ships is the generated bindings plus an empty
+The upshot: your server code never ships to players. What ships is the generated client code plus an empty
 shell of the cloud class name. You do not write or manage the stubs; they exist only in non-Editor
 compilation.
 
@@ -450,7 +466,7 @@ and `<CloudAsmName>.Client` for client scripts.
 ### Injected Services (`[CloudCodeService]`)
 
 A module gets its services in one of two ways — constructor injection and marked method parameters. Both
-are supported and both generate correct client bindings; the one exception is `IExecutionContext`, which
+are supported and both generate correct client code; the one exception is `IExecutionContext`, which
 must always be a method parameter (see below).
 
 **Constructor injection.** The class takes its services in a constructor; the runtime resolves them from the
@@ -484,7 +500,8 @@ parameters.
 generated client as an argument the caller has to supply, and is sent in the request payload. That is
 almost never what you want for a service — `IExecutionContext` in particular is a server-side interface
 the client cannot construct, so the generated client is unusable. No diagnostic fires; an unexplained
-error inside a generated `.g.cs` is the signal.
+error inside a generated `.g.cs` is the signal, which for `IExecutionContext` is the `CS0234` in
+[Error Messages](#error-messages).
 
 **`IExecutionContext` must be a `[CloudCodeService]` method parameter** — a constructor asking for it
 fails. Other services are fine in the constructor, and that is the tidier form when every endpoint uses
@@ -503,6 +520,51 @@ The runtime provides these without any registration:
 Anything else — `IGameApiClient` above all — must be registered in `CloudSetup.cs` (below) before it can be
 injected. Private helper methods are ordinary C# and need no attribute; only `[CloudCodeFunction]`
 endpoints do.
+
+### Logging
+
+Log through a constructor-injected `ILogger<T>`. `using Microsoft.Extensions.Logging;` compiles in the cloud
+assembly exactly as generated: do not edit the asmdef, and do not look for a logging DLL in the package to
+add to `precompiledReferences`, because the Editor passes it to every compile and the Cloud Code runtime
+supplies it when the module runs. Never use `Console.WriteLine` or any other `Console` call: that output
+never reaches the project's Cloud Code logs (`unity ugs observability logs list`, see
+`references/ugs-cli.md`), so only logger output
+can be read later.
+
+A log record carries only the project and environment ids beside the message, with no player id and no
+function name, so put whatever identifies the call in the message template:
+
+```csharp
+using System;
+using Microsoft.Extensions.Logging;
+using Unity.Services.CloudCode.Core;
+
+public class Rewards
+{
+    readonly ILogger<Rewards> _logger;
+    public Rewards(ILogger<Rewards> logger) => _logger = logger;
+
+    [CloudCodeFunction(nameof(Claim))]
+    public string Claim([CloudCodeService] IExecutionContext context, string rewardId)
+    {
+        if (string.IsNullOrEmpty(rewardId))
+        {
+            _logger.LogWarning("claim-refused function={Function} player={PlayerId} reward={RewardId}",
+                nameof(Claim), context.PlayerId, rewardId);
+            throw new ArgumentException("rewardId is required");
+        }
+        return rewardId;
+    }
+}
+```
+
+The record's body renders string placeholder values in quotes, as in `function="Claim" player="<id>"`, so
+search the logs for that form.
+
+The player id comes from `IExecutionContext`, so the parameter needs `[CloudCodeService]`. Without it the
+generated client fails to compile with `CS0234: The type or namespace name 'Core' does not exist in the
+namespace 'Unity.Services.CloudCode'`. That reads like a missing assembly reference, but the fix is the
+attribute, not an asmdef edit.
 
 ### Registering Services (`Cloud/CloudSetup.cs`)
 
@@ -592,7 +654,7 @@ public class TurnTimer
 
 ### Targeting an instance from the client
 
-A `.ccmu` client targets an instance through its constructor: the generated client takes the player ID or the session ID that its cloud class's `[StateScope]` needs (see [Generated Client Bindings](#generated-client-bindings)), and passes the matching `CloudCodeScope` for you.
+A `.ccmu` client targets an instance through its constructor: the generated client takes the player ID or the session ID that its cloud class's `[StateScope]` needs (see [Client Scripts (.ccmu)](#client-scripts-ccmu)), and passes the matching `CloudCodeScope` for you.
 
 ```csharp
 // Scope to a multiplayer session: the generated client takes the session ID
@@ -803,12 +865,10 @@ session, and remove it afterwards. A deployed function is callable by clients, s
 secret state such as `_secretAnswer`. This shows the values after deserialization, not the stored
 format.
 
-## Generated Client Bindings
+## Client Scripts (.ccmu)
 
 `.ccmu` and `.ccmr` both give you a strongly-typed client instead of raw `CallModuleEndpointAsync`, but
-they generate it in completely different ways. Do not mix the two flows.
-
-### `.ccmu` -- generated at compile time
+they generate it in completely different ways. Do not mix the two flows. A `.ccmu` client script gets its generated part at compile time. For the `.ccmr` flow, see [Generated Bindings (.ccmr, legacy)](#generated-bindings-ccmr-legacy).
 
 You do not write either half of this. The creation flow generates the cloud script and its client partial,
 and the client partial already carries `[CloudModuleClient(typeof(CloudClass))]`. From there the source
@@ -839,7 +899,9 @@ can call it; calling it from the client is a compile error, not a runtime `403`.
 assembly, and use that type from client code. The generator emits a data-only stub of it, with the same name and
 namespace, into the client assembly, in the Editor and in player builds. The game assembly sees the stub through the client assembly and never references the Editor-only cloud assembly. A class is reduced to its public instance fields and properties that have both a public getter and a public setter, and each one is emitted on the stub as a `{ get; set; }` property. Get-only, computed, `readonly` and private-setter members, non-public members, indexers, statics, consts, methods, constructors and initializers are not copied. The generator warns only about public members it leaves out because they are read-only (CCSG216) or computed (CCSG229); non-public, static, const and indexer members are skipped silently. Declare a model type as plain data with public settable members, and do not declare a second copy on the client. A type from any other assembly is referenced directly and is not stubbed.
 
-### `.ccmr` -- generated on demand from the deployed module
+## Generated Bindings (.ccmr, legacy)
+
+A `.ccmr` generates its bindings on demand from the deployed module.
 
 The generator reads the *deployed* module's metadata and writes one file per class under
 `Assets/CloudCode/GeneratedModuleBindings/`. Deploy first, then generate. Do not edit those files -- they
@@ -874,7 +936,7 @@ supported.
 
 ## Legacy Modules (`.ccmr`) - Maintenance Only
 
-**On Unity 6000.5+, do not create new `.ccmr` modules**; see
+**On Unity 6000.7+, do not create new `.ccmr` modules**; see
 [Creating a Cloud Code Module](#creating-a-cloud-code-module-ccmu) instead. This section covers reading,
 fixing and redeploying the `.ccmr` modules a project already has, and creating a new one on an older Editor,
 which cannot author `.ccmu`.
@@ -1190,7 +1252,12 @@ async Task SubscribeToMessages()
 void OnMessageReceived(IMessageReceivedEvent evt)
 {
     Debug.Log($"[{evt.MessageType}] {evt.Message}");
-    // var data = JsonUtility.FromJson<MyPayload>(evt.Message);
+    switch (evt.MessageType)
+    {
+        case "reward-granted":   // the type string your function passed when sending
+            // var data = JsonUtility.FromJson<MyPayload>(evt.Message);
+            break;
+    }
 }
 
 async Task Unsubscribe()
@@ -1207,10 +1274,10 @@ async Task Unsubscribe()
 1. Deploy with `unity command services.deployment deploy_items --paths <comma-separated paths>`.
 2. **Pass only what you mean to deploy** -- deploying everything can overwrite modules that are not ready
    to go out.
-3. A `.ccmu` deploys the compiled cloud assembly, under the **cloud asmdef's name**. Its client bindings
-   already exist -- they were generated when Unity compiled the module, so there is nothing to regenerate.
+3. A `.ccmu` deploys the compiled cloud assembly, under the **cloud asmdef's name**. Its client script's
+   generated part already exists -- it was generated when Unity compiled the module, so there is nothing to regenerate.
 4. A `.ccmr` builds and publishes its solution. After it deploys, generate or regenerate its bindings
-   (see [Generated Client Bindings](#generated-client-bindings)).
+   (see [Generated Bindings (.ccmr, legacy)](#generated-bindings-ccmr-legacy)).
 
 **The local Cloud Code server never deploys during play mode.** Entering play mode does not deploy modules to
 it, and nothing is deployed to it while the Editor is in play mode. Edit and deploy in edit mode, then
@@ -1319,6 +1386,7 @@ have it.
 | Error string | Cause | Fix |
 | :-- | :-- | :-- |
 | `Unsupported API Compatibility Level` | The project's Api Compatibility Level is not `.NET Standard 2.1` | Set it with `unity command settings.player set` (see [Requirements](#requirements)), then redeploy the `.ccmu` |
+| `CS0234: The type or namespace name 'Core' does not exist in the namespace 'Unity.Services.CloudCode'`, in a generated client file | An endpoint takes `IExecutionContext` without `[CloudCodeService]`, so the generator copied it into the client | Mark the parameter `[CloudCodeService]` (see [Logging](#logging)); do not edit the asmdef |
 | `Invalid constructor: type X must have exactly one public constructor` | The module class has no public constructor or several | Keep exactly one public constructor |
 | `Function's ... class in module ... requires a scope and must be called with a scope` | A `[StateScope]` function was called without a scope, or with the wrong one | Pass a `CloudCodeScope` that matches the class's `[StateScope]`, or use the generated client |
 | `This Cloud Code module's server Assembly Definition (.asmdef) is missing or misconfigured...` | The cloud asmdef is not Editor-only, has engine references, is auto-referenced, or lacks the Core and Apis references | Fix the asmdef, then create the script again |
