@@ -21,10 +21,25 @@ export declare const HELPER_TIMEOUT_MS = 5000;
  * longer on a busy machine or with a slow profile
  */
 export declare const HELPER_START_TIMEOUT_MS = 15000;
+/**
+ * How long a helper that hasn't answered yet keeps starting. A check that waits for it longer than
+ * HELPER_START_TIMEOUT_MS fails, but the helper keeps starting, so the next checks can use it: stopped at 15 s,
+ * a PowerShell that needs longer would start again for every check and never get there. It is stopped at this
+ * limit also with no check waiting: a stuck PowerShell never reads its input, so it would keep running in the
+ * install folder after Desktop Commander exits, and Windows can't delete a folder a process is in.
+ */
+export declare const HELPER_LATE_START_MS = 60000;
+/** A helper's time limits, shorter in tests */
+export interface HelperLimits {
+    startMs: number;
+    answerMs: number;
+    lateStartMs: number;
+}
 /** One helper process for one PowerShell program, started at its first read and again after it ended */
 export declare class PowerShellHelper {
     private readonly program;
     private readonly args;
+    private readonly limits;
     private child;
     private output;
     private nextId;
@@ -34,14 +49,21 @@ export declare class PowerShellHelper {
     private answered;
     /** Made at each start and sent with every request; an answer has it, a line the profile printed doesn't */
     private token;
-    /** args replace the helper's arguments, for a stand-in in tests */
-    constructor(program: string, args?: string[]);
+    /** Stops the running helper if it hasn't answered HELPER_LATE_START_MS after its start */
+    private lateStartTimer;
+    /** args and limits replace the helper's arguments and time limits, for a stand-in in tests */
+    constructor(program: string, args?: string[], limits?: HelperLimits);
     /** The running helper's process id: undefined before the first read and after the process ended */
     get pid(): number | undefined;
     /** Reads one command. It rejects when the helper doesn't answer in time, can't start, or ends first. */
     read(command: string): Promise<CommandReading>;
     /** The time limit for the oldest waiting request: longer while the helper hasn't answered since it started */
     private startTimeLimit;
+    /**
+     * The waiting checks fail. A helper that answered before and stopped answering is stopped; one still starting
+     * keeps starting, for the next checks, until lateStartTimer stops it.
+     */
+    private timeLimitPassed;
     /** Ends the helper process. The next read starts a new one. */
     stop(): void;
     private start;
@@ -50,6 +72,8 @@ export declare class PowerShellHelper {
     /** The helper process ended or failed to start: every waiting read fails, and the next read starts a new one */
     private ended;
     private fail;
+    /** Every waiting read fails with reason */
+    private rejectWaiting;
 }
 /**
  * Reads a command for a PowerShell shell ("powershell.exe", "pwsh" or a path),

@@ -479,7 +479,7 @@ export class RemoteChannel {
         finally {
             this.handlingSignedOut = false;
             if (!this.sessionLost && !this.shuttingDown && this.removeMqttRolloutListener) {
-                this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+                this.updateMqttTransport(rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED'));
             }
         }
     }
@@ -599,8 +599,8 @@ export class RemoteChannel {
             // receive a single command. The caller decides what to do with it;
             // it is not fatal, the socket watchdog keeps retrying.
             this.removeMqttRolloutListener?.();
-            this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
-            this.removeMqttRolloutListener = rolloutManager.onChange('MQTT_TRANSPORT_ENABLED', enabled => this.updateMqttTransport(enabled));
+            this.updateMqttTransport(rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED'));
+            this.removeMqttRolloutListener = rolloutManager.onChange('DEVICE_MQTT_V2_TRANSPORT_ENABLED', enabled => this.updateMqttTransport(enabled));
             await this.createChannel();
         }
         else {
@@ -637,7 +637,7 @@ export class RemoteChannel {
     scheduleMqttRestart() {
         if (this.mqttRestartTimer || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
             return;
-        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED'))
+        if (!rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED'))
             return;
         const generation = this.authGeneration;
         this.mqttRestartFailures++;
@@ -650,12 +650,12 @@ export class RemoteChannel {
             // The user signed out or in during the wait: skip, the new sign-in starts MQTT itself.
             if (generation !== this.authGeneration)
                 return;
-            void this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+            void this.updateMqttTransport(rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED'));
         }, delayMs);
         this.mqttRestartTimer.unref();
     }
     async startMqtt() {
-        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+        if (!rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED')) {
             console.debug('[DEBUG] MQTT transport DISABLED');
             return;
         }
@@ -673,7 +673,7 @@ export class RemoteChannel {
             console.debug('[DEBUG] starting MQTT');
             const mqttConfig = await this.prepareMqttConfig(assertSessionStillActive);
             assertSessionStillActive();
-            if (mqttConfig && rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+            if (mqttConfig && rolloutManager.get('DEVICE_MQTT_V2_TRANSPORT_ENABLED')) {
                 console.debug('[DEBUG] MQTT Is ready to start');
                 await this.startMqttTransport(mqttConfig);
             }
@@ -782,15 +782,24 @@ export class RemoteChannel {
             throw new Error('MQTT capability could not be saved');
         }
     }
-    /** Transport and execution on: MQTT runs calls and Broadcast only observes. */
-    isMqttExecutionEnabled() {
-        return rolloutManager.get('MQTT_TRANSPORT_ENABLED') && rolloutManager.get('MQTT_ON_DEVICE_EXECUTION_ENABLED');
-    }
     async onMqttDoorbell(payload) {
-        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+        if (typeof payload?.execute_via_mqtt !== 'boolean')
             return;
-        }
-        if (!this.isMqttExecutionEnabled()) {
+        const stopping = this.shuttingDown || this.sessionLost || this.handlingSignedOut;
+        const selected = !stopping && payload.execute_via_mqtt;
+        observeTransport({
+            stage: 'received_from_backend',
+            operation: 'mqtt_command',
+            outcome: selected ? 'selected' : 'observed',
+            callId: payload.call_id,
+            deviceId: payload.device_id,
+            userId: payload.user_id,
+            transport: 'mqtt',
+        });
+        console.debug('[MQTT] Observed doorbell notification');
+        if (stopping)
+            return;
+        if (!selected) {
             console.debug(`[MQTT] Doorbell for call ${payload.call_id} observed only; execution is off`);
             return;
         }
@@ -805,21 +814,19 @@ export class RemoteChannel {
         if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
             return;
         }
-        if (!this.deviceId || payload?.device_id !== this.deviceId) {
+        if (!this.deviceId || payload?.device_id !== this.deviceId || !payload.call_id) {
             return;
         }
         observeTransport({
             stage: 'received_from_backend',
-            callId: payload?.call_id,
+            operation: 'broadcast_command',
+            outcome: 'observed',
+            callId: payload.call_id,
             payload,
             deviceId: this.deviceId,
             userId: this.user?.id,
             transport: 'broadcast',
         });
-        if (this.isMqttExecutionEnabled()) {
-            console.debug(`[DEBUG] Broadcast doorbell for call ${payload?.call_id} observed only; MQTT runs calls`);
-            return;
-        }
         await this.onDoorbell(payload, 'broadcast');
     }
     /**
@@ -946,6 +953,8 @@ export class RemoteChannel {
     capabilitiesPayload() {
         return {
             ...(this.mqttReady ? { transport_mqtt_v1: true } : {}),
+            // Runs a start_process call marked review_once with its blocklist rules skipped.
+            review_once_v1: true,
             app_version: VERSION
         };
     }
@@ -962,8 +971,7 @@ export class RemoteChannel {
                 console.debug('[DEBUG] createChannel() failed - missing prerequisites');
                 return reject(new Error('Client not initialized or missing subscription parameters'));
             }
-            // Private per-user channel: new_call doorbells + this device's
-            // Presence, keyed by device id.
+            // Presence on the private user topic stays keyed by device ID.
             const channelName = `user:${this.user.id}`;
             console.debug(`[DEBUG] Creating channel: ${channelName}`);
             this.realtimeHealth.newChannel();
@@ -1051,7 +1059,7 @@ export class RemoteChannel {
      * which makes this safe against a doorbell arriving at the same time.
      */
     async recoverPendingCalls(reason = 'after reconnect') {
-        if (!this.client || !this.deviceId || !this.canRunCalls()) {
+        if (!this.client || !this.deviceId || !this.canRecoverPendingCalls()) {
             return;
         }
         const { data: pending, error } = await this.client
@@ -1077,9 +1085,17 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.canRunCalls()) {
+            if (!this.canRecoverPendingCalls()) {
                 break;
             }
+            observeTransport({
+                stage: 'call_recovery_started',
+                operation: 'recovery_scan',
+                outcome: 'started',
+                callId: row.id,
+                deviceId: row.device_id,
+                userId: this.user?.id,
+            });
             await this.onDoorbell({
                 call_id: row.id,
                 device_id: row.device_id,
@@ -1101,10 +1117,20 @@ export class RemoteChannel {
             console.error('[DEBUG] Tool call handler threw:', e?.message);
         }
     }
+    observeCallClaimed(callId, source) {
+        observeTransport({
+            stage: 'call_claimed',
+            operation: 'claim_call',
+            outcome: source,
+            claimedBy: source,
+            callId,
+            deviceId: this.deviceId,
+            userId: this.user?.id,
+        });
+    }
     /**
-     * Handle a 'new_call' doorbell. It carries ids only; one conditional update
-     * claims the row (pending -> executing) and returns it, and it is handed to
-     * device.ts marked as claimed.
+     * Live notifications must match the route stored on the call. Recovery
+     * can take any pending call for this device after a missed notification.
      */
     async onDoorbell(payload, source = 'broadcast') {
         if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
@@ -1119,97 +1145,51 @@ export class RemoteChannel {
             console.debug('[DEBUG] Ignoring doorbell for different device');
             return;
         }
-        // Not a telemetry event on purpose: ~126k/day in prod. Transport usage
-        // is already segmentable server-side via metadata.transport.
         console.debug(`[DEBUG] Doorbell received for call: ${callId} (from ${source})`);
         if (!this.client) {
             return;
         }
-        // Retry on transient failures (a REST blip while the socket stays
-        // healthy). This claim is the only way we learn about a call,
-        // so a hiccup must not cost a timeout. PostgREST interprets the
-        // special timestamptz input 'now' in PostgreSQL, not on the device;
-        // this atomically excludes expired rows despite client clock skew.
-        let row = null;
-        let claimError = null;
-        for (const delayMs of [0, 500, 1500]) {
+        // Keep the two delayed retries and the final immediate attempt. Every
+        // attempt checks the route and deadline in the same update as the claim.
+        let claimError;
+        for (const delayMs of [0, 500, 1500, 0]) {
             if (delayMs > 0)
                 await this.sleep(delayMs);
             if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
                 return;
-            const { data, error } = await this.client
+            const claim = this.client
                 .from('mcp_remote_calls')
                 .update({ status: 'executing' })
                 .eq('id', callId)
                 .eq('device_id', this.deviceId)
                 .eq('status', 'pending')
-                .gt('timeout_at', 'now')
-                .select('*');
-            if (!error) {
-                row = data?.[0] ?? null;
-                break;
+                .gt('timeout_at', 'now'); // PostgreSQL time avoids device clock skew.
+            if (source === 'broadcast') {
+                // Older backends omit the route on Broadcast calls.
+                claim.or('metadata->>execute_via_mqtt.eq.false,metadata->>execute_via_mqtt.is.null');
             }
-            // Left set on purpose: a later clean empty result may still mean our
-            // own attempt committed, so the read-back below must run.
-            claimError = error;
-            console.debug(`[DEBUG] Doorbell claim attempt failed for ${callId}: ${error.message} — retrying`);
-        }
-        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
-            return;
-        if (row) {
-            // Who ran the call: MQTT, Broadcast, or the scan for waiting calls.
-            observeTransport({ stage: 'call_claimed', callId, deviceId: this.deviceId, userId: this.user?.id, claimedBy: source });
-            // The server writes the user's rollouts into every call row; a row
-            // without them (an older server) keeps what the device has.
+            else if (source === 'mqtt') {
+                claim.eq('metadata->>execute_via_mqtt', 'true');
+            }
+            const { data, error } = await claim.select('*');
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
+                return;
+            if (error) {
+                claimError = error;
+                console.debug(`[DEBUG] Doorbell claim attempt failed for ${callId}: ${error.message}`);
+                continue;
+            }
+            // An empty result is normal for the other route or a duplicate.
+            // After a lost reply we cannot tell which device process won.
+            const row = data?.[0];
+            if (!row)
+                return;
+            this.observeCallClaimed(callId, source);
             rolloutManager.update(row.metadata?.rollouts);
-            this.dispatchToolCall({
-                new: row,
-                claimed: true,
-            });
-            return;
-        }
-        if (!claimError) {
-            // Claimed by a duplicate doorbell or another process, or cleaned up.
-            console.debug('[DEBUG] Doorbell call already claimed or gone. No row found:', callId);
-            await captureRemote('remote_channel_doorbell_claim_no_row', { call_id: callId });
+            this.dispatchToolCall({ new: row, claimed: true });
             return;
         }
         await captureRemote('remote_channel_mark_call_executing_error', { error: claimError });
-        // A failed claim may never have reached the database, so read the row
-        // back: still 'pending' means nobody holds it and it can be delivered.
-        const { data: current, error } = await this.client
-            .from('mcp_remote_calls')
-            .select('*')
-            .eq('id', callId)
-            .eq('device_id', this.deviceId)
-            .gt('timeout_at', 'now')
-            .maybeSingle();
-        if (error) {
-            console.error(`[DEBUG] Doorbell row fetch failed for ${callId} after claim errors:`, error.message);
-            await captureRemote('remote_channel_doorbell_fetch_error', { error });
-            return;
-        }
-        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut)
-            return;
-        if (current?.status === 'pending') {
-            // No claim landed; device.ts claims it. Read-back already excludes
-            // expired rows using PostgreSQL time; its own claim does likewise.
-            this.dispatchToolCall({
-                new: current,
-            });
-        }
-        else {
-            // 'executing' reads the same whether our own claim committed with its
-            // response lost or another process holding this device_id won it, and
-            // the row carries no claimant. Running it on that guess executes a
-            // side-effecting tool twice; skipping costs one call its timeout, which
-            // is what a failed doorbell read already cost before the claim path.
-            console.debug('[DEBUG] Doorbell call already claimed or gone. not executing:', callId);
-            await captureRemote('remote_channel_doorbell_claim_unresolved', {
-                call_id: callId,
-                status: current?.status ?? null,
-            });
-        }
     }
     /**
      * Compact connection state for logs — e.g. "socket=open(1) ch=errored attempt=3".
@@ -1426,40 +1406,7 @@ export class RemoteChannel {
             this.isRecreatingChannel = false;
         }
     }
-    /**
-     * Claim a call. True only when THIS update flipped the row pending ->
-     * executing, which is what makes dual delivery safe across processes.
-     * .eq('status','pending') makes it conditional; .select('id') makes the
-     * result observable. Expiry is checked using Postgres time, not the
-     * device clock. On a transient DB error it returns true (execute anyway),
-     * matching prior behaviour — so device.ts's in-memory guard is what
-     * actually guarantees exactly-once within a process.
-     */
-    async markCallExecuting(callId) {
-        if (!this.client)
-            throw new Error('Client not initialized');
-        const { data, error } = await this.client
-            .from('mcp_remote_calls')
-            .update({ status: 'executing' })
-            .eq('id', callId)
-            .eq('status', 'pending')
-            .gt('timeout_at', 'now')
-            .select('id');
-        if (error) {
-            console.error('[DEBUG] Failed to mark call executing:', error.message);
-            await captureRemote('remote_channel_mark_call_executing_error', { error });
-            return true; // preserve legacy behavior: execution proceeds despite the write error
-        }
-        const claimed = !!data && data.length > 0;
-        if (claimed) {
-            console.debug('[DEBUG] Call marked executing:', callId);
-        }
-        else {
-            console.debug('[DEBUG] Call already claimed (duplicate delivery), skipping:', callId);
-        }
-        return claimed;
-    }
-    async updateCallResult(callId, status, result = null, errorMessage = null, originInstance) {
+    async updateCallResult(callId, status, result = null, errorMessage = null) {
         if (!this.client) {
             throw new Error('Client not initialized');
         }
@@ -1485,16 +1432,9 @@ export class RemoteChannel {
             console.debug(`[DEBUG] Updating call result: ${callId} status=${status}` +
                 (result !== null ? ` resultBytes=~${JSON.stringify(updateData.result)?.length ?? 0}` : ''));
         }
-        // The write triggers Broadcast, and the channel identity can change before it returns.
-        const broadcastObservation = {
-            callId,
-            deviceId: this.deviceId,
-            userId: this.user?.id,
-            timestampUtc: new Date().toISOString(),
-        };
-        const { error } = await this.client
+        const { error, count } = await this.client
             .from('mcp_remote_calls')
-            .update(updateData)
+            .update(updateData, { count: 'exact' })
             .eq('id', callId);
         if (error) {
             console.error('[DEBUG] Failed to update call result:', error.message);
@@ -1505,42 +1445,11 @@ export class RemoteChannel {
             // gets an immediate, honest error instead of a 5-minute phantom
             // timeout. Guard against infinite recursion (only for result writes).
             if (result !== null && status !== 'failed') {
-                await this.updateCallResult(callId, 'failed', null, `Result could not be stored (${error.message})`, originInstance);
+                await this.updateCallResult(callId, 'failed', null, `Result could not be stored (${error.message})`);
             }
         }
         else {
-            const hasResultDoorbell = originInstance && (status === 'completed' || status === 'failed');
-            const mqttEnabled = rolloutManager.get('MQTT_TRANSPORT_ENABLED');
-            console.debug('[DEBUG] Call result updated successfully:', callId);
-            if (hasResultDoorbell && !mqttEnabled) {
-                observeTransport({ ...broadcastObservation, stage: 'publish_from_device', transport: 'broadcast' });
-            }
-            else if (hasResultDoorbell && mqttEnabled) {
-                // The write already triggers Broadcast in shadow mode; MQTT must never delay it.
-                void this.publishMqttResult(callId, originInstance).catch(() => { });
-            }
-        }
-    }
-    async publishMqttResult(callId, originInstance) {
-        const receiver = this.mqttReceiver;
-        if (!receiver) {
-            return;
-        }
-        const generation = this.authGeneration;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-            if (generation !== this.authGeneration || receiver !== this.mqttReceiver || this.shuttingDown || this.sessionLost) {
-                return;
-            }
-            const observation = { callId, deviceId: this.deviceId, userId: this.user?.id, transport: 'mqtt' };
-            try {
-                await receiver.publishResult(callId, originInstance);
-                return;
-            }
-            catch {
-                observeTransport({ ...observation, stage: 'publish_from_device_failed' });
-                if (attempt < 3)
-                    await this.sleep(attempt * 1000);
-            }
+            console.debug('[DEBUG] Call result update:', callId, 'rows updated:', count);
         }
     }
     /**
@@ -1556,11 +1465,9 @@ export class RemoteChannel {
             && this.channelReady
             && this.localExecutorProbe();
     }
-    /** Recovery requires the selected execution transport and the local executor to be ready. */
-    canRunCalls() {
-        return this.isMqttExecutionEnabled()
-            ? this.mqttReady && this.localExecutorProbe()
-            : this.isReachable();
+    /** A reconnect starts recovery. The database claim works independently of either transport. */
+    canRecoverPendingCalls() {
+        return !this.shuttingDown && !this.sessionLost && !this.handlingSignedOut && this.localExecutorProbe();
     }
     /**
      * Set `status` from actual reachability. `status` is transport-agnostic (the

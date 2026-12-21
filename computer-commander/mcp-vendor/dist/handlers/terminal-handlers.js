@@ -3,9 +3,9 @@ import { StartProcessArgsSchema, ReadProcessOutputArgsSchema, ForceTerminateArgs
 /**
  * Handle start_process command (improved execute_command)
  */
-export async function handleStartProcess(args) {
+export async function handleStartProcess(args, offerLocalReview = true) {
     const parsed = StartProcessArgsSchema.parse(args);
-    return startProcess(parsed);
+    return startProcess(parsed, undefined, offerLocalReview);
 }
 /**
  * Handle read_process_output command (improved read_output)

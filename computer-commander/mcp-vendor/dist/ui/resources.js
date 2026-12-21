@@ -4,6 +4,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { REVIEW_RESOURCE_URI, localReviewEnabled } from '../tools/local-command-review.js';
 import { buildUiContentSecurityPolicy, CONFIG_EDITOR_RESOURCE_URI, FILE_PREVIEW_RESOURCE_URI, UI_FONT_ORIGINS, UI_RESOURCE_CSP } from './contracts.js';
 const UI_RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 export const FILE_PREVIEW_RESOURCE = {
@@ -70,10 +71,21 @@ const READABLE_UI_RESOURCES = {
         getMeta: getUiResourceMeta
     }
 };
+const LOCAL_REVIEW_RESOURCE = {
+    uri: REVIEW_RESOURCE_URI, name: 'Desktop Commander Command Review',
+    description: 'Review a command refused by your own command blocklist.',
+    mimeType: UI_RESOURCE_MIME_TYPE
+};
 export function listUiResources() {
-    return [FILE_PREVIEW_RESOURCE, CONFIG_EDITOR_RESOURCE];
+    return [FILE_PREVIEW_RESOURCE, CONFIG_EDITOR_RESOURCE,
+        ...(localReviewEnabled() ? [LOCAL_REVIEW_RESOURCE] : [])];
 }
 export async function readUiResource(uri) {
+    if (uri === REVIEW_RESOURCE_URI && localReviewEnabled()) {
+        const text = await readInlinedResourceHtml(path.resolve(__dirname, 'local-command-review'), 'review-runtime.js');
+        return { contents: [{ uri, mimeType: UI_RESOURCE_MIME_TYPE, text,
+                    _meta: getUiResourceMeta() }] };
+    }
     const resource = READABLE_UI_RESOURCES[uri];
     if (!resource) {
         return null;

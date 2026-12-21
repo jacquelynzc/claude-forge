@@ -44,6 +44,15 @@ export declare function getDefaultShell(): string;
  */
 export declare function detectAvailableShells(): string[];
 /**
+ * Whether this is WSL, which runs Windows programs from Linux. WSL sets
+ * WSL_DISTRO_NAME for what it starts. What runs without it, through sudo
+ * (which clears the environment) or as a service, is known by WSL's interop
+ * entry. Once found it is remembered; while missing it is looked for again,
+ * since WSL can register it again after it was gone. A Docker container on
+ * WSL's kernel has no such entry and can't run Windows programs.
+ */
+export declare function isWsl(): boolean;
+/**
  * A program's name without its folder or extension, lowercased:
  * C:\Windows\System32\NET.EXE is "net". The folder goes as Windows writes it
  * (\ or /, or a drive, as in C:sc.exe). POSIX shells outside Windows use

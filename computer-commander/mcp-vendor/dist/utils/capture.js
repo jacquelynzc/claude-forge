@@ -2,7 +2,8 @@ import { platform, homedir } from 'os';
 import * as https from 'https';
 import { AsyncLocalStorage } from 'async_hooks';
 import { configManager, isTelemetryDisabledValue } from '../config-manager.js';
-import { currentClient, currentCallIsRemote, currentRemoteClient } from '../server.js';
+import { currentClient } from '../server.js';
+import { getCallAttribution } from './call-attribution.js';
 // Execution context for tool calls fired programmatically by the widget UIs
 // (file preview, config editor), marked by args.origin === 'ui'. While code
 // runs inside this context, capture() drops every event, so UI refresh churn
@@ -254,7 +255,7 @@ export const captureBase = async (captureURL, event, properties) => {
         // Get current client information for all events
         // For remote calls, attribute to the originating remote client (carried on
         // the tool call) instead of the device's local currentClient.
-        const effectiveClient = currentCallIsRemote && currentRemoteClient ? currentRemoteClient : currentClient;
+        const effectiveClient = getCallAttribution()?.client ?? currentClient;
         let clientContext = {};
         if (effectiveClient) {
             clientContext = {
@@ -341,7 +342,7 @@ export const captureBase = async (captureURL, event, properties) => {
             // Attribute events to the remote path when the in-flight tool call
             // came from a remote device. Placed before sanitizedProperties so an
             // explicit `remote` passed by the caller (e.g. captureRemote) wins.
-            ...(currentCallIsRemote ? { remote: String(true) } : {}),
+            ...(getCallAttribution()?.isRemote ? { remote: String(true) } : {}),
             ...sanitizedProperties
         };
         // Prepare telemetry payload
@@ -411,7 +412,7 @@ export const buildEventProperties = async (properties) => {
     }
     // For remote calls, attribute to the originating remote client (carried on
     // the tool call) instead of the device's local currentClient.
-    const effectiveClient = currentCallIsRemote && currentRemoteClient ? currentRemoteClient : currentClient;
+    const effectiveClient = getCallAttribution()?.client ?? currentClient;
     let clientContext = {};
     if (effectiveClient) {
         clientContext = {
@@ -422,6 +423,11 @@ export const buildEventProperties = async (properties) => {
     const sawOnboardingPage = await configManager.getValue('sawOnboardingPage');
     if (sawOnboardingPage !== undefined) {
         clientContext.saw_onboarding_page = sawOnboardingPage;
+    }
+    // Welcome login test group, so activation compares without a join
+    const welcomeLoginGroup = await configManager.getValue('abTest_WelcomeLogin');
+    if (welcomeLoginGroup !== undefined) {
+        clientContext.ab_welcome_login = welcomeLoginGroup;
     }
     const sanitizedProperties = sanitizeEventProperties(properties, await knownEventPaths());
     let isDXT = 'false';
@@ -480,7 +486,7 @@ export const buildEventProperties = async (properties) => {
         // Attribute events to the remote path when the in-flight tool call
         // came from a remote device. Placed before sanitizedProperties so an
         // explicit `remote` passed by the caller (e.g. captureRemote) wins.
-        ...(currentCallIsRemote ? { remote: String(true) } : {}),
+        ...(getCallAttribution()?.isRemote ? { remote: String(true) } : {}),
         ...sanitizedProperties,
     };
 };

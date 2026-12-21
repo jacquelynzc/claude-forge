@@ -23,7 +23,7 @@ export declare class ChannelUnreachableError extends Error {
 export type BroadcastDoorbell = {
     call_id: string;
     device_id: string;
-    user_id?: string;
+    tool_name: string;
 };
 interface DeviceData {
     user_id: string;
@@ -181,8 +181,6 @@ export declare class RemoteChannel {
     private cancelMqttRestart;
     private stopMqttTransport;
     private setMqttReady;
-    /** Transport and execution on: MQTT runs calls and Broadcast only observes. */
-    private isMqttExecutionEnabled;
     private onMqttDoorbell;
     private recoverAfterMqttChange;
     private onBroadcastDoorbell;
@@ -224,10 +222,10 @@ export declare class RemoteChannel {
     /** Hand a call to device.ts, observing the rejection — the handler is async
      * and an unhandled rejection terminates the process. */
     private dispatchToolCall;
+    private observeCallClaimed;
     /**
-     * Handle a 'new_call' doorbell. It carries ids only; one conditional update
-     * claims the row (pending -> executing) and returns it, and it is handed to
-     * device.ts marked as claimed.
+     * Live notifications must match the route stored on the call. Recovery
+     * can take any pending call for this device after a missed notification.
      */
     private onDoorbell;
     /**
@@ -258,18 +256,7 @@ export declare class RemoteChannel {
      * Recreate the channel by destroying old one and creating fresh instance.
      */
     private recreateChannel;
-    /**
-     * Claim a call. True only when THIS update flipped the row pending ->
-     * executing, which is what makes dual delivery safe across processes.
-     * .eq('status','pending') makes it conditional; .select('id') makes the
-     * result observable. Expiry is checked using Postgres time, not the
-     * device clock. On a transient DB error it returns true (execute anyway),
-     * matching prior behaviour — so device.ts's in-memory guard is what
-     * actually guarantees exactly-once within a process.
-     */
-    markCallExecuting(callId: string): Promise<boolean>;
-    updateCallResult(callId: string, status: string, result?: any, errorMessage?: string | null, originInstance?: string): Promise<void>;
-    private publishMqttResult;
+    updateCallResult(callId: string, status: string, result?: any, errorMessage?: string | null): Promise<void>;
     /**
      * Reachable means all of it is true at once: the private channel is
      * joined, the join's status write landed, and the local executor answers.
@@ -279,8 +266,8 @@ export declare class RemoteChannel {
      * and `status`.
      */
     private isReachable;
-    /** Recovery requires the selected execution transport and the local executor to be ready. */
-    private canRunCalls;
+    /** A reconnect starts recovery. The database claim works independently of either transport. */
+    private canRecoverPendingCalls;
     /**
      * Set `status` from actual reachability. `status` is transport-agnostic (the
      * server filters on it), so it must not follow one channel's health — the

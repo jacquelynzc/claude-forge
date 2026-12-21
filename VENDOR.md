@@ -8,9 +8,9 @@ rather than re-cloned, so the bytes here are the bytes that were in use.
 |---|---|---|---|
 | ui-craft | https://github.com/educlopez/ui-craft.git | commit 37f48d9 (imported as "1.0.0"); skills, commands and agents updated to v1.0.21 on 2026-12-08; fork plugin version 1.1.0 | ~/.claude/plugins/cache/ui-craft/ui-craft/1.0.0/, then a 3-way merge |
 | caveman | https://github.com/JuliusBrussee/caveman | commit 0d95a81d35a9 | ~/.claude/plugins/cache/caveman/caveman/0d95a81d35a9/ |
-| superpowers | https://github.com/obra/superpowers.git | 7.0.2 (tag v7.0.2) | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/, replaced with v7.0.2 on 2026-12-08 |
-| humanizer | https://github.com/blader/humanizer.git | 2.8.2 | ~/.claude/plugins/cache/humanizer/humanizer/2.8.2/ |
-| computer-commander | https://github.com/wonderwhy-er/DesktopCommanderMCP.git | v0.3.5 (tag) | re-cloned from upstream 2026-09-22, updated to v0.2.52 on 2026-10-05, to v0.3.1 on 2026-10-24, to v0.3.5 on 2026-12-08 |
+| superpowers | https://github.com/obra/superpowers.git | 7.1.0 (tag v7.1.0, updated 2026-12-21) | ~/.claude/plugins/cache/superpowers-dev/superpowers/6.1.1/, replaced with v7.0.2 on 2026-12-08 |
+| humanizer | https://github.com/blader/humanizer.git | 5.0.2 (tag v5.0.2, updated 2026-12-21; the fork was already at 4.0.0, this row said 2.8.2) | ~/.claude/plugins/cache/humanizer/humanizer/2.8.2/ |
+| computer-commander | https://github.com/wonderwhy-er/DesktopCommanderMCP.git | v0.3.9 (tag) | re-cloned from upstream 2026-09-22, updated to v0.2.52 on 2026-10-05, to v0.3.1 on 2026-10-24, to v0.3.5 on 2026-12-08, to v0.3.9 on 2026-12-21 |
 | memory (remember) | https://github.com/Digital-Process-Tools/claude-remember.git | v0.47.0 (tag) | re-cloned from upstream 2026-10-15, updated to v0.47.0 on 2026-12-08 |
 | unity-dev (unity) | https://github.com/Unity-Technologies/unity-agent-plugin | 0.1.10-beta, commit fa46de8591a2 | re-cloned from upstream 2026-11-01, synced to fa46de8 on 2026-12-08 |
 | game-trends (game-trend-skills) | https://github.com/malicaki/game-trend-skills | 0.1.0, commit b073dc7bae3c | re-cloned from upstream 2026-11-01 |
@@ -585,6 +585,30 @@ Build output and `node_modules` force-added (`git add -f`, 1438 new files).
 Housekeeping in the same change: root `.gitignore` expanded and `.DS_Store`
 untracked.
 
+### Updated to v0.3.9, 1.9.0
+
+Updated 2026-12-21 from v0.3.5 (plugin 1.8.0 to 1.9.0, marketplace 1.21.0 to
+1.22.0, shared with the superpowers and humanizer updates). 54 upstream commits,
+47 files differ. Applied with `scripts/update-computer-commander.sh v0.3.9 --apply`;
+all four patches applied clean, no re-derivation needed.
+
+Reviewed beyond "the patches apply": no new hosts in code; no new network call
+sites (`mqtt-enrollment.ts` and `exit-process.ts` already existed); every patch
+target still present. New telemetry code (`command-check-telemetry.ts`,
+`monthly-usage.ts`, `call-attribution.ts`) sends only through `capture()`, which
+0001 guards. `captureRemote()` still delegates to `capture()`. Remote-device mode
+still starts only via the `remote` argument or `DC_REMOTE_DEVICE=true`. Root
+`.js` files are the same three installers (deleted by 0003) plus
+`test-listener-bug.js`; `postinstall` is still removed. New
+`src/tools/local-command-review.ts` has no network or process code (it is an
+approval UI panel for commands). Not read line by line: the other changed files.
+
+Verified: `__forkDisabled` 7x in `dist/utils/capture.js`, 2x in
+`dist/utils/feature-flags.js`, 2x in `dist/remote-device/diagnostics/upload.js`.
+No installer files in `dist/`. `plugin.json` valid.
+`initialize` + `tools/list` returns `computer-commander 0.3.9` with 25 tools.
+Build output and `node_modules` force-added (`git add -f`).
+
 ### unity-dev sync to fa46de8591a2, 2026-12-08
 
 Applied locally with `scripts/update-game-plugins.sh --apply unity-dev`
@@ -646,6 +670,25 @@ changed type. New executable helpers: `skills/executing-plans/scripts/task-start
 network). The brainstorming skill still ships a local HTTP/WebSocket helper
 (`skills/brainstorming/scripts/server.cjs`), bound to 127.0.0.1 by default (`BRAINSTORM_HOST`
 overrides it) with an origin check; it already existed in 6.1.1.
+
+## superpowers 7.1.0 and humanizer 5.0.2
+
+Updated 2026-12-21 (marketplace 1.21.0 to 1.22.0). Weekly upstream check
+reviewed both before applying.
+
+superpowers 7.0.2 to 7.1.0: same prunes as 7.0.2 (`docs/`, `scripts/`,
+`assets/`, `RELEASE-NOTES.md`, `.antigravity-plugin/`, `.devin-plugin/`,
+`.muse-plugin/`, `.hermes-plugin/`, `skills/diagnosing-superpowers/`,
+`tests/devin/`, `tests/diagnosing-superpowers/`). Hooks: `hooks/session-start`
+is now POSIX `sh` and `run-hook.cmd` was rewritten for portability. It still only
+prints `using-superpowers/SKILL.md`; no network calls, no `npx`, no MCP server.
+New: `references/branch-guard.md`, a worktree-finishing test.
+
+humanizer 4.0.0 to 5.0.2: the fork was at 4.0.0, not 2.8.2 as the table said.
+Taken: `SKILL.md`, `AGENTS.md`, `README.md`, `.claude-plugin/plugin.json`.
+Left out, new upstream: `.agents/`, `.codex-plugin/`, `skills/humanizer/`
+(duplicate of root `SKILL.md`), `assets/`, `tests/`, `.gitattributes`. No
+hooks, MCP, or network calls.
 
 ## common-ground
 

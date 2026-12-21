@@ -26,6 +26,17 @@ export const HELPER_TIMEOUT_MS = 5000;
  * longer on a busy machine or with a slow profile
  */
 export const HELPER_START_TIMEOUT_MS = 15000;
+/**
+ * How long a helper that hasn't answered yet keeps starting. A check that waits for it longer than
+ * HELPER_START_TIMEOUT_MS fails, but the helper keeps starting, so the next checks can use it: stopped at 15 s,
+ * a PowerShell that needs longer would start again for every check and never get there. It is stopped at this
+ * limit also with no check waiting: a stuck PowerShell never reads its input, so it would keep running in the
+ * install folder after Desktop Commander exits, and Windows can't delete a folder a process is in.
+ */
+export const HELPER_LATE_START_MS = 60000;
+const HELPER_LIMITS = {
+    startMs: HELPER_START_TIMEOUT_MS, answerMs: HELPER_TIMEOUT_MS, lateStartMs: HELPER_LATE_START_MS
+};
 /** The folder Desktop Commander is installed in, where its own node:local process runs too */
 const mcpRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 /**
@@ -275,10 +286,11 @@ function commandLineWords(text) {
 }
 /** One helper process for one PowerShell program, started at its first read and again after it ended */
 export class PowerShellHelper {
-    /** args replace the helper's arguments, for a stand-in in tests */
-    constructor(program, args = helperArgs(program)) {
+    /** args and limits replace the helper's arguments and time limits, for a stand-in in tests */
+    constructor(program, args = helperArgs(program), limits = HELPER_LIMITS) {
         this.program = program;
         this.args = args;
+        this.limits = limits;
         this.output = '';
         this.nextId = 1;
         this.pending = new Map();
@@ -304,8 +316,18 @@ export class PowerShellHelper {
     }
     /** The time limit for the oldest waiting request: longer while the helper hasn't answered since it started */
     startTimeLimit() {
-        const limitMs = this.answered ? HELPER_TIMEOUT_MS : HELPER_START_TIMEOUT_MS;
-        return setTimeout(() => this.fail(`PowerShell did not answer in ${limitMs / 1000} seconds`), limitMs);
+        const limitMs = this.answered ? this.limits.answerMs : this.limits.startMs;
+        return setTimeout(() => this.timeLimitPassed(`PowerShell did not answer in ${limitMs / 1000} seconds`), limitMs);
+    }
+    /**
+     * The waiting checks fail. A helper that answered before and stopped answering is stopped; one still starting
+     * keeps starting, for the next checks, until lateStartTimer stops it.
+     */
+    timeLimitPassed(reason) {
+        if (this.answered)
+            this.fail(reason);
+        else
+            this.rejectWaiting(reason);
     }
     /** Ends the helper process. The next read starts a new one. */
     stop() {
@@ -327,6 +349,10 @@ export class PowerShellHelper {
         this.child = child;
         this.output = '';
         this.answered = false;
+        const lateStartMs = this.limits.lateStartMs;
+        // Not unref'd: Desktop Commander ends when nothing holds it, and a stuck helper never reads its input, so it
+        // wouldn't see that. This timer holds Desktop Commander until it has stopped the helper.
+        this.lateStartTimer = setTimeout(() => this.fail(`PowerShell did not answer in ${lateStartMs / 1000} seconds`), lateStartMs);
         this.token = randomBytes(16).toString('hex');
         child.stdout?.setEncoding('utf8');
         child.stdout?.on('data', (chunk) => this.onOutput(child, chunk));
@@ -336,7 +362,8 @@ export class PowerShellHelper {
         child.stdin?.on('error', () => { });
         child.on('error', (error) => this.ended(child, `PowerShell could not start: ${error.message}`));
         child.on('exit', (code, signal) => this.ended(child, `PowerShell ended before it answered (${signal ?? `exit code ${code}`})`));
-        // The helper never keeps Desktop Commander running; a waiting read's timer does until it's answered
+        // The helper never keeps Desktop Commander running; a waiting read's timer does until it's answered, and
+        // lateStartTimer until the helper first answers or is stopped
         child.unref();
         // The pipes are sockets: unref() keeps them from holding Desktop Commander open
         child.stdin.unref();
@@ -366,11 +393,15 @@ export class PowerShellHelper {
             return;
         }
         // Only the helper has this start's token: the profile ran before the helper read a request
-        const request = answer?.token === this.token ? this.pending.get(answer.id) : undefined;
+        if (answer?.token !== this.token)
+            return;
+        // Also an answer to a check that already failed while the helper was starting: it has started
+        this.answered = true;
+        clearTimeout(this.lateStartTimer);
+        const request = this.pending.get(answer.id);
         if (!request)
             return;
         this.pending.delete(answer.id);
-        this.answered = true;
         clearTimeout(this.timer);
         this.timer = this.pending.size > 0 ? this.startTimeLimit() : undefined;
         if (typeof answer.error === 'string') {
@@ -391,9 +422,14 @@ export class PowerShellHelper {
     fail(reason) {
         const child = this.child;
         this.child = undefined;
+        clearTimeout(this.lateStartTimer);
+        child?.kill();
+        this.rejectWaiting(reason);
+    }
+    /** Every waiting read fails with reason */
+    rejectWaiting(reason) {
         clearTimeout(this.timer);
         this.timer = undefined;
-        child?.kill();
         const waiting = [...this.pending.values()];
         this.pending.clear();
         for (const request of waiting)

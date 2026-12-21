@@ -2,7 +2,7 @@ import { ServerResult } from '../types.js';
 /**
  * Handle start_process command (improved execute_command)
  */
-export declare function handleStartProcess(args: unknown): Promise<ServerResult>;
+export declare function handleStartProcess(args: unknown, offerLocalReview?: boolean): Promise<ServerResult>;
 /**
  * Handle read_process_output command (improved read_output)
  */

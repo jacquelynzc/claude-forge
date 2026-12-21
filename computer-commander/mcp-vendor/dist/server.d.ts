@@ -38,9 +38,4 @@ declare let currentClient: {
     name: string;
     version: string;
 };
-declare let currentCallIsRemote: boolean;
-declare let currentRemoteClient: {
-    name?: string;
-    version?: string;
-} | null;
-export { currentClient, currentCallIsRemote, currentRemoteClient };
+export { currentClient };

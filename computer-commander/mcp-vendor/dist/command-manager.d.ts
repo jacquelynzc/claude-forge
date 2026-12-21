@@ -1,3 +1,4 @@
+import { type ShellType } from './utils/shell.js';
 import { type CommandReadOptions, type CommandReading } from './utils/command-reading.js';
 /**
  * The check's answer for one command.
@@ -21,6 +22,21 @@ export type CommandCheck = {
     verdict: 'failed';
     reason: string;
 };
+/** Internal diagnosis of the exact enforcement decision, not a second parse. */
+export type CommandCheckFailureCategory = 'parse_error' | 'incomplete_arguments' | 'shell_unavailable' | 'config_error' | 'validator_error';
+export type DetailedCommandCheck = Extract<CommandCheck, {
+    verdict: 'allowed' | 'unseen';
+}> | (Extract<CommandCheck, {
+    verdict: 'blocked';
+}> & {
+    detectedExecutable: string;
+    reader: ShellType;
+}) | (Extract<CommandCheck, {
+    verdict: 'failed';
+}> & {
+    failureCategory: CommandCheckFailureCategory;
+    reader: ShellType;
+});
 /** Something in a command that hides the program it runs from the check */
 export interface UnseenProgram {
     /** What hides it, as the shell reads it (in PowerShell, an alias's target): "eval", "Invoke-Expression", "$tool" or "deploy.sh" */
@@ -91,6 +107,10 @@ declare class CommandManager {
      *   PowerShell or start_process answers.
      */
     checkCommand(command: string, shell: string, options?: CommandReadOptions): Promise<CommandCheck>;
+    /** Internal policy review: continue inspecting all other commands and nested shells. */
+    checkReviewedCommand(command: string, shell: string, reviewedRules: ReadonlySet<string>): Promise<CommandCheck>;
+    /** Same enforcement decision, with internal diagnostics for start_process. */
+    checkCommandDetailed(command: string, shell: string, options?: CommandReadOptions, reviewedRules?: ReadonlySet<string>): Promise<DetailedCommandCheck>;
     /**
      * checkCommand() for a command, or for a command text in it: each text is
      * checked once per command in each shell, however many readings give it.

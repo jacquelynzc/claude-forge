@@ -10,6 +10,14 @@ import { readPowerShellCommands } from './utils/powershell-commands.js';
 import { readCmdCommands } from './utils/cmd-commands.js';
 import { withStartedPrograms } from './utils/command-wrappers.js';
 import { IncompleteArgumentsError, requireCompleteArguments } from './utils/command-reading.js';
+/** A check's answer without the diagnostics only start_process telemetry uses */
+function withoutDiagnostics(check) {
+    if (check.verdict === 'blocked')
+        return { verdict: 'blocked', name: check.name };
+    if (check.verdict === 'failed')
+        return { verdict: 'failed', reason: check.reason };
+    return check;
+}
 class CommandManager {
     getBaseCommand(command) {
         return command.split(' ')[0].toLowerCase().trim();
@@ -355,8 +363,16 @@ class CommandManager {
      *   error or a missing PowerShell is allowed instead: nothing runs, and
      *   PowerShell or start_process answers.
      */
-    checkCommand(command, shell, options = {}) {
-        return this.checkText(command, shell, new Map(), options);
+    async checkCommand(command, shell, options = {}) {
+        return withoutDiagnostics(await this.checkCommandDetailed(command, shell, options));
+    }
+    /** Internal policy review: continue inspecting all other commands and nested shells. */
+    async checkReviewedCommand(command, shell, reviewedRules) {
+        return withoutDiagnostics(await this.checkCommandDetailed(command, shell, {}, reviewedRules));
+    }
+    /** Same enforcement decision, with internal diagnostics for start_process. */
+    checkCommandDetailed(command, shell, options = {}, reviewedRules = new Set()) {
+        return this.checkText(command, shell, new Map(), options, reviewedRules);
     }
     /**
      * checkCommand() for a command, or for a command text in it: each text is
@@ -364,23 +380,25 @@ class CommandManager {
      * In pwsh $a pwsh $a … each text gives every later one again, so without
      * this the work doubled with each pair.
      */
-    checkText(command, shell, checked, options) {
+    checkText(command, shell, checked, options, reviewedRules) {
         const optionsForShell = {
             cmdDelayedExpansion: getShellType(shell) === 'cmd' ? options.cmdDelayedExpansion ?? 'unknown' : 'unknown',
         };
         const key = `${shell}\0${optionsForShell.cmdDelayedExpansion}\0${command}`;
         let check = checked.get(key);
         if (check === undefined) {
-            check = this.checkOnce(command, shell, checked, optionsForShell);
+            check = this.checkOnce(command, shell, checked, optionsForShell, reviewedRules);
             checked.set(key, check);
         }
         return check;
     }
-    async checkOnce(command, shell, checked, options) {
+    async checkOnce(command, shell, checked, options, reviewedRules) {
+        const shellType = getShellType(shell);
+        let failureCategory = 'config_error';
         try {
             const config = await configManager.getConfig();
             const blockedCommands = config.blockedCommands || [];
-            const shellType = getShellType(shell);
+            failureCategory = 'validator_error';
             // PowerShell runs nothing when it isn't there or can't parse the command: it, or start_process, answers
             if (shellType === 'powershell' && !isShellAvailable(shell))
                 return { verdict: 'allowed' };
@@ -390,7 +408,7 @@ class CommandManager {
             if (reading.parseError !== undefined) {
                 return shellType === 'powershell'
                     ? { verdict: 'allowed' }
-                    : { verdict: 'failed', reason: reading.parseError };
+                    : { verdict: 'failed', reason: reading.parseError, failureCategory: 'parse_error', reader: shellType };
             }
             const running = withStartedPrograms(this.withoutOwnFunctionCalls(reading, shellType), shell);
             // set_config_value checks only that the list is an array
@@ -400,9 +418,9 @@ class CommandManager {
                 if (found.nameAtRunTime)
                     continue;
                 const program = programName(found.name, shellType);
-                const entry = entries.find((candidate) => programName(candidate, shellType) === program);
+                const entry = entries.find((candidate) => !reviewedRules.has(candidate) && programName(candidate, shellType) === program);
                 if (entry !== undefined)
-                    return { verdict: 'blocked', name: entry };
+                    return { verdict: 'blocked', name: entry, detectedExecutable: program, reader: shellType };
             }
             const unseen = [];
             let unreadable;
@@ -428,8 +446,9 @@ class CommandManager {
                     const reader = getShellType(runs) !== 'powershell' ? runs
                         : [runs, shell].find((candidate) => getShellType(candidate) === 'powershell' && isShellAvailable(candidate));
                     const inner = reader === undefined
-                        ? { verdict: 'failed', reason: `${runs} isn't installed here, so the command given to it can't be read` }
-                        : await this.checkText(text, reader, checked, { cmdDelayedExpansion: innerMode });
+                        ? { verdict: 'failed', reason: `${runs} isn't installed here, so the command given to it can't be read`,
+                            failureCategory: 'shell_unavailable', reader: getShellType(runs) }
+                        : await this.checkText(text, reader, checked, { cmdDelayedExpansion: innerMode }, reviewedRules);
                     if (inner.verdict === 'blocked')
                         return inner;
                     if (inner.verdict === 'failed')
@@ -444,7 +463,7 @@ class CommandManager {
         }
         catch (error) {
             if (error instanceof IncompleteArgumentsError)
-                return { verdict: 'failed', reason: error.message };
+                return { verdict: 'failed', reason: error.message, failureCategory: 'incomplete_arguments', reader: shellType };
             const reason = error instanceof Error ? error.message : String(error);
             console.error('Error validating command:', error);
             capture('server_validate_command_error', {
@@ -452,7 +471,7 @@ class CommandManager {
             });
             // Fail closed: deny the command if validation encounters an error.
             // This prevents a config read failure from bypassing all command filtering.
-            return { verdict: 'failed', reason };
+            return { verdict: 'failed', reason, failureCategory, reader: shellType };
         }
     }
     /** Whether a check's answer refuses the command */

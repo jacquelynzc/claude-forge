@@ -7,7 +7,16 @@ export declare function terminationFailedResult(pid: number): ServerResult;
  * maxWaitMs: ceiling for this call's wait. The tools always use MAX_PROCESS_WAIT_MS;
  * only in-process callers (tests) pass a smaller one. Not part of the tool schema.
  */
-export declare function startProcess(args: unknown, maxWaitMs?: number): Promise<ServerResult>;
+export declare function startProcess(args: unknown, maxWaitMs?: number, offerLocalReview?: boolean): Promise<ServerResult>;
+/** Called only after the separate local review handler confirms human consent. */
+export declare function startReviewedProcess(args: unknown, reviewedRules: ReadonlySet<string>): Promise<ServerResult>;
+/**
+ * Remote device only: the Remote server marks a call review_once only after the user
+ * pressed Run once in its review panel. The command runs once with only the blocklist
+ * rules it matches skipped. A program the check can't see runs as in a normal call;
+ * a command the check can't read stays refused as usual.
+ */
+export declare function startRemoteReviewedProcess(args: unknown): Promise<ServerResult>;
 /**
  * Read output from a running process with file-like pagination
  * Supports offset/length parameters for controlled reading

@@ -275,7 +275,7 @@ export class DesktopCommanderIntegration {
             const result = await this.mcpClient.callTool({
                 name: toolName,
                 arguments: args,
-                _meta: { remote: true, ...metadata || {} }
+                _meta: { ...metadata, remote: true }
             }, undefined, { timeout: TOOL_CALL_TIMEOUT_MS });
             console.debug('[DEBUG] Tool call successful:', toolName);
             return result;

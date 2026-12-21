@@ -1,11 +1,10 @@
 import { type IClientOptions } from "mqtt";
-/** Identify a call for MQTT observation. */
-export interface MqttDoorbell {
+export type MqttDoorbell = {
     call_id: string;
     user_id: string;
     device_id: string;
-    IS_MQTT_EXECUTION_ENABLED?: boolean;
-}
+    execute_via_mqtt: boolean;
+};
 export interface MqttConfig {
     url: string;
     options: IClientOptions;
@@ -39,8 +38,6 @@ export declare class MqttTransport {
     onFailed?: () => void);
     /** Make one connection attempt and resolve after QoS 1 SUBACK and the readiness update. */
     start(): Promise<void>;
-    /** Publish one bounded result attempt without queuing it for a later connection. */
-    publishResult(callId: string, originInstance: string): Promise<void>;
     /** Stop reconnects, reject pending startup and withdraw readiness on sign-out/shutdown. */
     stop(): Promise<void>;
 }
