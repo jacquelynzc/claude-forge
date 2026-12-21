@@ -1,3 +1,3 @@
 # name upstream-url pinned-commit  (rewritten by scripts/update-game-plugins.sh --apply)
-unity-dev https://github.com/Unity-Technologies/unity-agent-plugin fa46de8591a2e9be4be75de54fb1fe7ca0e8f802
+unity-dev https://github.com/Unity-Technologies/unity-agent-plugin c2eab5cfcc8a55234e43e3d7935742c1e4032710
 game-trends https://github.com/malicaki/game-trend-skills b073dc7bae3c7eb4b4d248ba4d6ac052a8e9c9d5
